@@ -49,6 +49,7 @@ YAML_FILES = $(shell find .github -type f \( -name '*.yml' -o -name '*.yaml' \) 
 RESOURCES = $(CONTENTS)/Resources
 ARCH ?= $(shell uname -m)
 SWIFT_FLAGS ?=
+SWIFTPM_BUILD_SYSTEM ?= swiftbuild
 SWIFTPM_FLAGS ?=
 
 # Pick the icon source based on which bundle we are building. Dev builds get
@@ -70,16 +71,17 @@ local:
 	$(MAKE) all LOCAL=1 ARCH=arm64 APP_NAME="FreeFlow Local" BUNDLE_ID=com.zachlatta.freeflow.local
 
 ifeq ($(LOCAL),1)
-LOCAL_BUILD_INPUTS = scripts/package-local-resources.sh Package.swift Package.resolved $(wildcard LocalASR/*.swift) $(wildcard LocalCleanup/*.swift)
+LOCAL_BUILD_INPUTS = scripts/package-local-resources.sh scripts/package-local-runtime.sh Package.swift Package.resolved $(wildcard LocalASR/*.swift) $(wildcard LocalCleanup/*.swift)
 endif
 
 $(APP_EXECUTABLE_TARGET): $(SOURCES) Info.plist FreeFlow.entitlements Makefile $(ICON_ICNS) $(LOCAL_BUILD_INPUTS)
 	@mkdir -p "$(MACOS_DIR)" "$(RESOURCES)"
 ifeq ($(LOCAL),1)
-	swift build --build-system swiftbuild $(SWIFTPM_FLAGS) -c release --arch arm64 --product FreeFlowLocal
-	@set -e; bin_dir="$$(swift build --build-system swiftbuild $(SWIFTPM_FLAGS) -c release --arch arm64 --show-bin-path)"; \
+	swift build --build-system $(SWIFTPM_BUILD_SYSTEM) $(SWIFTPM_FLAGS) -c release --arch arm64 --product FreeFlowLocal
+	@set -e; bin_dir="$$(swift build --build-system $(SWIFTPM_BUILD_SYSTEM) $(SWIFTPM_FLAGS) -c release --arch arm64 --show-bin-path)"; \
 		./scripts/package-local-resources.sh "$$bin_dir" "$(RESOURCES)" .build/checkouts; \
 		cp "$$bin_dir/FreeFlowLocal" "$(APP_EXECUTABLE)"
+	@./scripts/package-local-runtime.sh "$(APP_EXECUTABLE)" "$(CONTENTS)" "$(CODESIGN_IDENTITY)"
 else ifeq ($(ARCH),universal)
 	swiftc $(SWIFT_FLAGS) \
 		-parse-as-library \

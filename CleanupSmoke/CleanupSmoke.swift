@@ -4,7 +4,15 @@ import LocalCleanup
 
 @main
 struct CleanupSmoke {
-    static func main() async throws {
+    static func main() async {
+        do { try await run() }
+        catch {
+            fputs("Cleanup smoke failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
         defer {
             var usage = rusage()
             if getrusage(RUSAGE_SELF, &usage) == 0 { print("peak_resident_bytes=\(usage.ru_maxrss)") }

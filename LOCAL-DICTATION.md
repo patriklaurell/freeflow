@@ -21,7 +21,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadCom
 
 The first build fetches pinned Swift dependencies. `Package.resolved` records transitive versions. FluidAudio's optional traits are disabled, though SwiftPM may still download its declared binary artifact while resolving the package.
 
-The output is `build/FreeFlow Local.app`. Make packages the MLX Metal library, tokenizer resources, privacy manifests, and dependency license notices before signing. Packaging fails if required bundles are missing. `CODESIGN_IDENTITY=-` is an ad-hoc signature for local testing. For distribution, pass your Developer ID Application identity, verify the signature, and complete your normal notarization process; no release or notarization is performed by this handoff.
+The output is `build/FreeFlow Local.app`. Make packages the MLX Metal library, tokenizer resources, privacy manifests, dependency license notices, and required Swift compatibility libraries before signing. Packaging fails if required bundles are missing. `CODESIGN_IDENTITY=-` is an ad-hoc signature for local testing. For distribution, pass your Developer ID Application identity, verify the signature, and complete your normal notarization process; no release or notarization is performed by this handoff.
 
 ```sh
 codesign --verify --deep --strict 'build/FreeFlow Local.app'
@@ -70,6 +70,8 @@ Qwen3.5-4B-4bit/
   tokenizer_config.json
   chat_template.jinja
 ```
+
+If Metal is unavailable to the current process, cleanup reports an error and the app keeps the raw transcript.
 
 Cleanup defaults off. Enable **Clean up dictation on this Mac** after verifying Qwen. Exact-wording shortcuts and macros bypass it. Cleanup receives only the transcript and vocabulary, with fresh conversation state per request. JSON encoding separates transcript data from system instructions. Output checks reject malformed responses, large rewrites, and detected number or negation changes. These checks cannot prove semantic equivalence: assess meaning, language, and style on a representative corpus. Any cleanup error returns raw transcription, with a fallback status in history.
 
@@ -139,3 +141,12 @@ Measure recording-stop to confirmed insertion (separately from the smoke runner'
 - The full app source, including MLX, compiles and links with the native build engine. Qwen tokenizer round trips pass for English and Swedish, and its local chat template renders successfully. GPU bundle and generation validation remain pending the missing Xcode Metal Toolchain component.
 - macOS speech synthesis is blocked in the agent sandbox; English/Swedish audio inference, WER, physically disconnected networking, microphone-to-insertion tests, and Accessibility learning need a normal desktop session.
 - Developer ID distribution signing and notarization have not been performed. Nothing was released or merged.
+
+## Follow-up validation — 2026-11-24
+
+- The installed Metal compiler is present and executable. The agent session's Xcode launcher cannot discover it through the normal component service. Building with the Xcode compatibility engine, an explicit Metal toolchain in its build-parameters file, and a writable Metal module cache succeeds. `SWIFTPM_BUILD_SYSTEM` now allows selecting that engine; the default remains `swiftbuild`. A normal Terminal should use the standard build commands above.
+- The complete local app and both smoke executables build, including the 4.5 MB MLX Metal library. The ad-hoc signed application passes `codesign --verify --deep --strict`. Swift compatibility libraries are scanned, bundled and signed for the declared deployment target; execution on older macOS versions is still untested.
+- Repeated resource packaging exposed read-only dependency license files. Packaging now replaces those generated copies, and two consecutive packaging runs pass.
+- `make check` and `git diff --check` pass. The rebuilt Parakeet runner loads the model in 6.092 seconds with 2,982,379,520 peak resident bytes. This measures model loading only.
+- This agent sandbox exposes no Metal device. The cleanup runner now exits with a clear error instead of reaching MLX's fatal device initialization, and the app can use its raw-transcript fallback. Weight loading and generation must still be tested in a normal desktop session.
+- Synthetic speech generation, English/Swedish WER, disconnected-network inference, TextEdit insertion, and Accessibility vocabulary learning remain pending. No microphone or Accessibility permission prompts were triggered. Developer ID signing/notarization and release remain pending.

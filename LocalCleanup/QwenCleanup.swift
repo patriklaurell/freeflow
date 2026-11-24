@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MLXLLM
 import MLXLMCommon
 import Tokenizers
@@ -29,6 +30,7 @@ public actor QwenCleanup {
         defer { busy = false }
         try Task.checkCancellation()
         let prompt = try CleanupPolicy.request(transcript: transcript, vocabulary: vocabulary)
+        guard MTLCreateSystemDefaultDevice() != nil else { throw GPUUnavailable() }
         let model = try await loadedModel()
         try Task.checkCancellation()
         // Model weights are shared; every request gets fresh conversation and KV state.
@@ -38,6 +40,12 @@ public actor QwenCleanup {
         let response = try await session.respond(to: prompt)
         try Task.checkCancellation()
         return try CleanupPolicy.validated(response, original: transcript)
+    }
+
+    public struct GPUUnavailable: LocalizedError {
+        public var errorDescription: String? {
+            "Local cleanup needs access to the Mac’s Metal GPU. Run the app in a normal desktop session."
+        }
     }
 
     private func loadedModel() async throws -> ModelContainer {

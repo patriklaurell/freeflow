@@ -27,21 +27,21 @@ for dependency in "$checkouts"/*; do
     for notice in LICENSE LICENSE.txt LICENSE.md COPYING NOTICE; do
         if [[ -f "$dependency/$notice" ]]; then
             mkdir -p "$resources/Licenses/$name"
-            cp "$dependency/$notice" "$resources/Licenses/$name/$notice"
+            cp -f "$dependency/$notice" "$resources/Licenses/$name/$notice"
         fi
     done
 done
 for dependency in mlx mlx-c; do
     if [[ -f "$checkouts/mlx-swift/Source/Cmlx/$dependency/LICENSE" ]]; then
-        cp "$checkouts/mlx-swift/Source/Cmlx/$dependency/LICENSE" "$resources/Licenses/mlx-swift/$dependency-LICENSE"
+        cp -f "$checkouts/mlx-swift/Source/Cmlx/$dependency/LICENSE" "$resources/Licenses/mlx-swift/$dependency-LICENSE"
     fi
 done
-if [[ -f LICENSE ]]; then cp LICENSE "$resources/Licenses/FreeFlow-LICENSE"; fi
+if [[ -f LICENSE ]]; then cp -f LICENSE "$resources/Licenses/FreeFlow-LICENSE"; fi
 for relative in metal-cpp/LICENSE.txt json/LICENSE.MIT fmt/LICENSE mlx/ACKNOWLEDGMENTS.md mlx-c/ACKNOWLEDGMENTS.md; do
     source="$checkouts/mlx-swift/Source/Cmlx/$relative"
     if [[ -f "$source" ]]; then
         destination="$resources/Licenses/mlx-swift/vendor/$relative"
         mkdir -p "$(dirname "$destination")"
-        cp "$source" "$destination"
+        cp -f "$source" "$destination"
     fi
 done
