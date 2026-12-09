@@ -112,7 +112,7 @@ target("FreeFlowIOS", shared + paths("SetupApp/*.swift"), manifest,
        "app", "com.apple.product-type.application", dict(
            PRODUCT_BUNDLE_IDENTIFIER="$(FREEFLOW_BUNDLE_PREFIX)", INFOPLIST_FILE="SetupApp/Info.plist",
            CODE_SIGN_ENTITLEMENTS="FreeFlow.entitlements", LD_RUNPATH_SEARCH_PATHS="$(inherited) @executable_path/Frameworks"), depends=["FreeFlowKeyboard"])
-test_helpers = [p for p in ["Keyboard/TranscriptInsertionGuard.swift", "Keyboard/KeyboardSessionRecovery.swift", "Keyboard/KeyboardInputState.swift", "Keyboard/KeyboardSurfaceView.swift", "Keyboard/WebAudioCapture.swift", "SetupApp/ReduxModelInstaller.swift", "SetupApp/SetupModel.swift"] if (ROOT / p).exists()]
+test_helpers = [p for p in ["Keyboard/TranscriptInsertionGuard.swift", "Keyboard/KeyboardSessionRecovery.swift", "Keyboard/KeyboardRecordingBuffer.swift", "Keyboard/KeyboardInputState.swift", "Keyboard/KeyboardSurfaceView.swift", "Keyboard/WebAudioCapture.swift", "SetupApp/ReduxModelInstaller.swift", "SetupApp/SetupModel.swift"] if (ROOT / p).exists()]
 target("FreeFlowIOSTests", shared + test_helpers + paths("Tests/*.swift"), manifest + capture_resources,
        "xctest", "com.apple.product-type.bundle.unit-test", dict(
            PRODUCT_BUNDLE_IDENTIFIER="$(FREEFLOW_BUNDLE_PREFIX).tests", GENERATE_INFOPLIST_FILE="YES",

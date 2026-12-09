@@ -6,7 +6,7 @@ This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The 
 
 ## Prototype boundaries
 
-- **14 seconds maximum per recording.** The timer/sample cap stops automatically. This keeps each request inside Redux's single-pass window; longer recordings are future work.
+- **Up to five minutes per recording.** An elapsed timer shows the recording duration. Stop ends capture normally; the time/sample cap also stops automatically. Longer audio is transcribed in sequential overlapping windows, then inserted once as a complete result.
 - **Automatic insertion after transcription.** Tap Dictate, speak, then Stop; the completed transcript is inserted into the unchanged target field without another tap. Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later. No Return key or send action is generated.
 - Memory warnings release the speech model and cancel active dictation with an interruption message. Already inserted text remains in the host field. An idle model release shows a neutral preparation prompt, and repeated warnings do not overwrite the current status.
 - **English and Swedish**, detected by the multilingual model. No claim of measured language accuracy until device evaluation is recorded below.
@@ -58,9 +58,10 @@ Existing installs keep Redux selected until a verified alternative is explicitly
 - Compute: both encoders use **CPU only**, remaining models **CPU + Neural Engine**; simulator uses CPU only. `AsrModels.loadLocal` never downloads missing assets. Each request has fresh decoder state. The Mac app's existing v3 adapter and compute policy are unchanged.
 - Store: separate immutable revision directories under `Models/ParakeetRedux` and `Models/ParakeetV3` in the App Group. Download to staging, validate, then rename into place. The keyboard revalidates hashes before loading; a ready marker alone never authorizes inference. Explicit installation can recover an unfinished revision folder with no ready marker: after verifying a fresh download, retain the original folder in one bounded quarantine slot and publish the replacement. Any existing marker, including an invalid one, prevents replacement; published revisions are never overwritten underneath a live reader.
 - Selection: the setup app verifies a model before atomically writing a bounded, enum-only JSON preference. A missing preference preserves Redux; malformed data fails locally. Activation never implicitly downloads or changes engines during a recording. No UserDefaults, transcript content or audio is added to shared persistence.
-- Capture: attached nonpersistent `WKWebView`, bundled HTML and no remote subresources; strict main-frame/origin permission checks, 16 kHz mono PCM, stateful FIR resampling, session/sequence validation, final-packet acknowledgment, startup/stop deadlines and heartbeat watchdog.
+- Capture: attached nonpersistent `WKWebView`, bundled HTML and no remote subresources; strict main-frame/origin permission checks, 16 kHz mono PCM, stateful FIR resampling, session/sequence validation, final-packet acknowledgment, startup/stop deadlines and heartbeat watchdog. A capped Float32 buffer holds at most 4,800,000 samples (19.2 MB payload), reserves storage once, and transfers ownership to inference at Stop. Audio remains in memory; no audio files are written.
+- Longer recordings: FluidAudio's existing approximately 15-second windows and 2-second overlap retain context across boundaries. The keyboard uses one chunk worker and the native token/timing merger, with fresh decoding state and the same loaded models. Optional dual decoding and eager seam-gap repair are disabled to avoid extra concurrent work and copied repair audio; boundary accuracy must still be checked on representative speech. This does not change the Mac app's ASR configuration.
 - Teardown: stop media tracks and WebKit capture, cancel inference, wait for model release before another preparation. Swift cancellation cannot instantly interrupt a synchronous Core ML operation; late completions are discarded.
-- Resource checks: the initial 64 MiB load / 32 MiB inference headroom reserves are provisional admission checks, **not measured iOS limits or proof that the model fits**. Record the actual phone's memory behavior before adjusting them.
+- Resource checks: the initial 64 MiB load / 32 MiB inference headroom reserves are provisional admission checks, **not measured iOS limits or proof that the model fits**. Before recording, require headroom for the bounded recording payload plus that inference reserve (51 MiB total), so capacity is checked before the user speaks. Record the actual phone's memory behavior before adjusting these reserves.
 
 WebKit capture follows a publicly implemented technique. Apple's custom-keyboard documentation does not guarantee microphone access through this path. Physical-device behavior and distribution acceptance must be tested; no App Store approval is claimed.
 
@@ -86,7 +87,7 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
 - iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
-- All **81 XCTest cases** passed on the iOS 27 simulator, including automatic-insertion guards, multi-chunk integrity checking and cancellation, model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- All **86 XCTest cases** passed on the iOS 27 simulator, including long-recording limits and buffer ownership, automatic-insertion guards, multi-chunk integrity checking and cancellation, model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed; the bundled capture page is unchanged by the duration extension.
 - The updated shared `LocalASR` target built for macOS. Synthetic keyboard renderings were inspected in light/dark mode, including result presentation; layout checks cover widths of 320, 393 and 430 points.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
@@ -127,6 +128,25 @@ The fix preserves per-load hashing and cancellation. Regression tests verify a m
 
 After the successful v3 device test, the user requested automatic insertion. Completion now checks the current document, surrounding text and selection, consumes the recording ticket, and inserts synchronously on the main actor. There is no suspension between that final check and the host call. The existing reentrancy flag prevents host callbacks caused by insertion from invalidating that insertion. A changed target discards the result instead of inserting into another field. Regression tests cover duplicates, cancellation, superseded recordings and each context mismatch. The signed update installed and launched successfully, and the user confirmed that Dictate → Stop now inserts automatically without an Insert tap. The prior Swedish offline acceptance used explicit Insert; offline conditions were not separately restated for this automatic-insertion check.
 
+### Longer recordings — 2026-12-09
+
+The 14-second limit was a prototype capture restriction, not the model's total transcription limit. The adapter now accepts up to 300 seconds and uses the pinned runtime's overlapping-window merger with one worker. The timer, audio sample cap and status share that limit. Automatic insertion still happens only once, after all windows complete. Tests cover full input forwarding at the five-minute limit, cap-crossing capture packets, final samples, cancellation and bounded ownership transfer.
+
+The exact updated adapter and v3 snapshot were tested on the Mac with invented speech synthesized locally using Samantha and Alva. These are synthetic host checks, not phone accuracy or latency measurements:
+
+| Language | Audio duration | Warm transcription | Normalized WER |
+|---|---:|---:|---:|
+| English | 31.4 s | 0.51 s | 1.1% |
+| English | 99.2 s | 1.10 s | 1.6% |
+| English | 275.7 s | 2.94 s | 1.9% |
+| Swedish | 32.8 s | 0.37 s | 9.0% |
+| Swedish | 91.6 s | 0.98 s | 12.3% |
+| Swedish | 293.0 s | 2.74 s | 15.9% |
+
+The long recordings retained their ending sentences and deliberately repeated phrases. No whole paragraphs disappeared. Boundary accuracy is imperfect: one English word was duplicated across two windows, and one Swedish boundary phrase was shortened. Same-audio single-window controls also reproduced many Swedish phonetic and compound-word errors, so the WER cannot all be attributed to chunking. No heuristic word deduplication or cleanup is applied that could erase intentional repetition.
+
+Sampled transient physical footprint peaked at 140,150,512 bytes (about 134 MiB) across these host probes. A focused 22-window English run's post-window footprint rose only from 58.25 to 61.79 MB. Cancellation returned `CancellationError`, unloaded in 0.009 seconds, and a subsequent short transcription succeeded. These observations do not establish the keyboard's iPhone memory budget. Device tests exceeding 14 seconds, and the full five-minute limit, remain pending.
+
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
 | Check | Required result | Status |
@@ -137,7 +157,7 @@ Run an installed Release build without the debugger as well as an instrumented d
 | Offline English, containing app force-quit | FreeFlow Dictate → Parakeet preview → Insert in Notes with Wi-Fi and cellular off | Unverified; previous report used Apple Dictation |
 | Offline Swedish, containing app force-quit | v3 in Notes with Wi-Fi and cellular off, FreeFlow's own controls | User confirmed after preparation memory fix |
 | English and Swedish quality | Complete text; record WER and stop-to-insert timing separately | v3 Swedish smoke user-confirmed; quantitative quality and English FreeFlow check pending |
-| 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |
+| Short and long speech: 15 / 30 / 90 / 300 seconds, plus silence | Full final word, bounded memory, no lost or repeated phrases at window boundaries | Automated adapter/buffer tests passed; physical longer-recording check pending |
 | At least 50 repeated recordings | No progressive footprint growth or extension termination | Pending |
 | Cancel during preparation/recording/inference | Microphone clears, result discarded, subsequent recording works | Pending |
 | Field/selection change, keyboard dismissal/switch | No delayed insertion into a different target | Pending |

@@ -23,6 +23,40 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
+    func testLongRecordingAndExactFiveMinuteLimitAreForwardedWithoutTruncation() async throws {
+        XCTAssertEqual(ReduxKeyboardTranscriber.maximumSampleCount, 4_800_000)
+        let factory = ReduxTestFactory()
+        let transcriber = makeTranscriber(factory)
+        let boundary = ReduxKeyboardTranscriber.sampleRate * 15
+        for count in [ReduxKeyboardTranscriber.sampleRate * 30 + 17,
+                      ReduxKeyboardTranscriber.sampleRate * 300] {
+            var samples = [Float](repeating: 0, count: count)
+            samples[0] = 0.125
+            samples[boundary] = -0.25
+            samples[count - 1] = 0.5
+            let result = try await transcriber.transcribe(samples: samples)
+            XCTAssertEqual(result, "Synthetic transcript")
+            let worker = await factory.sessions[0]
+            let received = await worker.recordings.last
+            XCTAssertEqual(received?.count, count)
+            XCTAssertEqual(received?.first, 0.125)
+            XCTAssertEqual(received?.last, 0.5)
+            if let received, received.count > boundary { XCTAssertEqual(received[boundary], -0.25) }
+        }
+        let count = await factory.loadCount
+        XCTAssertEqual(count, 1)
+        await transcriber.unload()
+    }
+
+    func testLongFormProfileUsesOneWorkerWithoutEagerRepairBuffers() {
+        let configuration = ReduxKeyboardTranscriber.inferenceConfiguration
+        XCTAssertEqual(configuration.sampleRate, 16_000)
+        XCTAssertEqual(configuration.parallelChunkConcurrency, 1)
+        XCTAssertEqual(configuration.melChunkContextOverride, false)
+        XCTAssertFalse(configuration.dualDecodeArbitration)
+        XCTAssertFalse(configuration.seamGapRepair)
+    }
+
     func testReusesPreparedSessionAndForwardsSwedishHint() async throws {
         let factory = ReduxTestFactory()
         let transcriber = makeTranscriber(factory)
@@ -115,7 +149,9 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         let cancelled = ReduxTestGate()
         let worker = ReduxTestSession(started: started, release: release, cancelled: cancelled)
         let transcriber = ReduxKeyboardTranscriber(modelDirectory: directory) { _, _ in worker }
-        let recording = Task { try await transcriber.transcribe(samples: [0]) }
+        let recording = Task {
+            try await transcriber.transcribe(samples: [Float](repeating: 0, count: 20 * ReduxKeyboardTranscriber.sampleRate))
+        }
         await started.wait()
         recording.cancel()
         await cancelled.wait()

@@ -13,7 +13,7 @@ final class KeyboardViewController: UIInputViewController {
     private var recordingDeadline: Task<Void, Never>?
     private var generation = UUID()
     private var insertion = TranscriptInsertionGuard()
-    private var samples: [Float] = []
+    private var recordingAudio = KeyboardRecordingBuffer(maximumSampleCount: ReduxKeyboardTranscriber.maximumSampleCount)
     private var visible = false
     private var inserting = false
     private var prepared = false
@@ -185,10 +185,18 @@ final class KeyboardViewController: UIInputViewController {
         if phase == .recording { stopRecording(); return }
         if phase == .idle { prepare(); return }
         guard phase == .ready, modelRelease == nil, hasFullAccess, prepared else { return }
+        // Admit the bounded recording buffer before taking audio, keeping the
+        // existing inference reserve. This is headroom, not a measured iOS limit.
+        let recordingBytes = ReduxKeyboardTranscriber.maximumSampleCount * MemoryLayout<Float>.stride
+        do {
+            try requireMemory(megabytes: 32 + (recordingBytes + 1_048_575) / 1_048_576)
+        } catch {
+            update(error.localizedDescription)
+            return
+        }
         let ticket = insertion.begin(context: context())
         generation = ticket
-        samples.removeAll(keepingCapacity: false)
-        samples.reserveCapacity(ReduxKeyboardTranscriber.maximumSampleCount)
+        recordingAudio.begin()
         previewText = ""
         phase = .starting
         update("Starting microphone…")
@@ -203,11 +211,21 @@ final class KeyboardViewController: UIInputViewController {
                 try Task.checkCancellation()
                 guard self.insertion.accepts(ticket), self.visible else { return }
                 self.phase = .recording
-                self.update("Listening · up to 14 seconds")
+                self.update(self.recordingStatus(elapsedSeconds: 0))
                 self.recordingDeadline = Task { [weak self] in
-                    do { try await Task.sleep(nanoseconds: 14_000_000_000) } catch { return }
-                    guard let self, self.insertion.accepts(ticket) else { return }
-                    self.stopRecording()
+                    let clock = ContinuousClock()
+                    let started = clock.now
+                    let deadline = started.advanced(by: .seconds(ReduxKeyboardTranscriber.maximumAudioSeconds))
+                    while true {
+                        do { try await clock.sleep(until: min(deadline, clock.now.advanced(by: .seconds(1)))) }
+                        catch { return }
+                        guard let self, self.insertion.accepts(ticket), self.phase == .recording else { return }
+                        if clock.now >= deadline {
+                            self.stopRecording(reachedLimit: true)
+                            return
+                        }
+                        self.update(self.recordingStatus(elapsedSeconds: Int(started.duration(to: clock.now).components.seconds)))
+                    }
                 }
             } catch { self.captureFailed(error, ticket: ticket) }
         }
@@ -215,19 +233,24 @@ final class KeyboardViewController: UIInputViewController {
 
     private func receive(_ chunk: [Float], ticket: UUID) {
         guard insertion.accepts(ticket), [.starting, .recording, .stopping].contains(phase) else { return }
-        let remaining = ReduxKeyboardTranscriber.maximumSampleCount - samples.count
-        samples.append(contentsOf: chunk.prefix(max(0, remaining)))
-        if samples.count == ReduxKeyboardTranscriber.maximumSampleCount, phase == .recording {
-            stopRecording()
+        recordingAudio.append(chunk)
+        if recordingAudio.isFull, phase == .recording {
+            stopRecording(reachedLimit: true)
         }
     }
 
-    private func stopRecording() {
+    private func recordingStatus(elapsedSeconds: Int) -> String {
+        let maximum = ReduxKeyboardTranscriber.maximumAudioSeconds
+        return String(format: "Listening · %d:%02d / %d:%02d", elapsedSeconds / 60, elapsedSeconds % 60,
+                      maximum / 60, maximum % 60)
+    }
+
+    private func stopRecording(reachedLimit: Bool = false) {
         guard phase == .recording, let ticket = insertion.session, let engine else { return }
         recordingDeadline?.cancel()
         recordingDeadline = nil
         phase = .stopping
-        update("Finishing audio…")
+        update(reachedLimit ? "Recording limit reached. Finishing audio…" : "Finishing audio…")
         operation = Task { [weak self] in
             guard let self else { return }
             do {
@@ -235,15 +258,14 @@ final class KeyboardViewController: UIInputViewController {
                 try Task.checkCancellation()
                 guard self.insertion.accepts(ticket), self.visible else { return }
                 guard self.hasFullAccess else { throw KeyboardError.accessChanged }
-                guard self.samples.count >= 1_600,
-                      self.samples.contains(where: { abs($0) > 0.001 }) else {
+                guard self.recordingAudio.count >= 1_600,
+                      self.recordingAudio.samples.contains(where: { abs($0) > 0.001 }) else {
                     throw KeyboardError.noAudio
                 }
                 try self.requireMemory(megabytes: 32)
                 self.phase = .transcribing
-                self.update("Transcribing on this iPhone…")
-                let audio = self.samples
-                self.samples.removeAll(keepingCapacity: false)
+                self.update(reachedLimit ? "Transcribing full-length recording…" : "Transcribing on this iPhone…")
+                let audio = self.recordingAudio.take()
                 let result = try await engine.transcribe(samples: audio)
                 try Task.checkCancellation()
                 guard self.visible, self.insertion.accepts(ticket) else { return }
@@ -310,7 +332,7 @@ final class KeyboardViewController: UIInputViewController {
         recordingDeadline?.cancel()
         recordingDeadline = nil
         capture?.cancel()
-        samples.removeAll(keepingCapacity: false)
+        recordingAudio.reset()
         if !keepsResult { previewText = "" }
         if mustUnload {
             let previousRelease = modelRelease

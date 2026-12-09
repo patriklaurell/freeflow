@@ -2,13 +2,24 @@
 import FluidAudio
 import Foundation
 
-/// A local-only Parakeet session for short keyboard recordings.
+/// A local-only Parakeet session for keyboard recordings up to five minutes.
 /// Audio must be mono Float32 at 16 kHz. The language hint filters the writing
 /// script; it does not force recognition of a particular spoken language.
 public actor ReduxKeyboardTranscriber {
     public static let sampleRate = 16_000
-    public static let maximumAudioSeconds = 14
+    public static let maximumAudioSeconds = 300
     public static let maximumSampleCount = sampleRate * maximumAudioSeconds
+
+    // Keep long recordings on one inference worker. The optional seam-repair
+    // pass eagerly copies many probe windows even with a single worker, so it
+    // is disabled for the keyboard's memory-constrained profile.
+    static let inferenceConfiguration = ASRConfig(
+        sampleRate: sampleRate,
+        parallelChunkConcurrency: 1,
+        melChunkContext: false,
+        dualDecodeArbitration: false,
+        seamGapRepair: false
+    )
 
     public enum ModelVersion: Sendable, Equatable {
         case redux
@@ -36,7 +47,7 @@ public actor ReduxKeyboardTranscriber {
             case .busy: return "The speech model is still finishing another operation. Try again."
             case .emptyAudio: return "No audio was recorded."
             case .invalidAudio: return "The recording contains invalid audio samples."
-            case .recordingTooLong: return "This keyboard prototype supports recordings up to 14 seconds."
+            case .recordingTooLong: return "This keyboard supports recordings up to 5 minutes."
             case .unsupportedLanguage: return "Choose automatic, English, or Swedish transcription."
             case .modelUnavailable: return "The local speech model could not load. Check its download in FreeFlow."
             case .transcriptionFailed: return "The speech model could not transcribe this recording. Try again."
@@ -210,18 +221,20 @@ private actor FluidReduxKeyboardSession: ReduxKeyboardSession {
             configuration: configuration,
             encoderComputeUnits: .cpuOnly
         )
-        manager = AsrManager(models: models)
+        manager = AsrManager(config: ReduxKeyboardTranscriber.inferenceConfiguration, models: models)
     }
 
     func transcribe(samples: [Float], language: String?) async throws -> String {
         guard let manager else { throw ReduxKeyboardTranscriber.Failure.modelUnavailable }
         try Task.checkCancellation()
-        // Very short taps are padded to one second. Never exceed the single-pass
-        // 15-second model window, which would start FluidAudio's chunk workers.
+        // Very short taps are padded to one second. Longer recordings use
+        // FluidAudio's overlapping windows and merger on a single worker.
         var audio = samples
         if audio.count < ReduxKeyboardTranscriber.sampleRate {
             audio += [Float](repeating: 0, count: ReduxKeyboardTranscriber.sampleRate - audio.count)
         }
+        // Never carry state across recordings. The long-form path also creates
+        // a fresh decoder for each overlapping window using these same models.
         var decoder = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
         let result = try await manager.transcribe(
             audio,
