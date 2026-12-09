@@ -8,6 +8,7 @@ This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The 
 
 - **14 seconds maximum per recording.** The timer/sample cap stops automatically. This keeps each request inside Redux's single-pass window; longer recordings are future work.
 - **Final preview and explicit Insert.** Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later.
+- Memory warnings release the speech model. Completed previews remain available for explicit Insert; active dictation is cancelled with an interruption message. An idle model release shows a neutral preparation prompt, and repeated warnings do not overwrite the current status.
 - **English and Swedish**, detected by the multilingual model. No claim of measured language accuracy until device evaluation is recorded below.
 - A basic Swedish/English character layout, numbers, shift, space, delete, return and next-keyboard button work without Full Access.
 - Secure/phone-pad fields and apps that reject custom keyboards use Apple's keyboard.
@@ -81,16 +82,23 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
 - iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
-- All **31 XCTest cases** passed on the iOS 27 simulator, including the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- All **38 XCTest cases** passed on the iOS 27 simulator, including seven memory-recovery cases and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
-- No physical iPhone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance has been established by these checks. Initial launch requires trusting the developer identity in iOS Settings; this user step and the offline acceptance test remain pending.
+- These automated checks do not establish physical microphone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance.
+
+### Manual device feedback — 2026-12-09
+
+- The user trusted the installed developer app, provisioned Redux and confirmed successful English dictation and insertion in the setup app's synthetic test field on the iPhone 16 Pro.
+- After insertion, the keyboard displayed the memory-warning recovery message. This confirms that the memory-warning path needs testing after successful results as well as during recording; it does not establish measured memory headroom or repeated-session stability.
+- Offline dictation with the containing app force-quit, Swedish evaluation, latency and peak memory measurements remain pending.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
 | Check | Required result | Status |
 |---|---|---|
-| iPhone 16 Pro signed install | App + extension share the correct App Group | Passed installation and profile checks; developer trust pending |
+| iPhone 16 Pro signed install | App + extension share the correct App Group | Passed; user confirmed launch and model provisioning |
+| Setup-field English smoke test | Record → Redux → Insert | User confirmed; memory-recovery message appeared afterward |
 | Cold, offline, containing app force-quit | Record → Redux → Insert in Notes | Pending |
 | Warm English and Swedish | Complete text; record WER and stop-to-insert timing separately | Pending |
 | 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |

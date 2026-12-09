@@ -4,7 +4,7 @@ import UIKit
 import os
 
 final class KeyboardViewController: UIInputViewController {
-    private enum Phase { case idle, preparing, ready, starting, recording, stopping, transcribing, result, releasing }
+    private typealias Phase = KeyboardSessionRecovery.Phase
     private var phase: Phase = .idle
     private var capture: WebAudioCapture!
     private var engine: ReduxKeyboardTranscriber?
@@ -108,13 +108,17 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         visible = false
         endSession(unload: true)
-        preview.text = ""
+        update("Tap Prepare to load Redux.")
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        endSession(unload: true)
-        update("Memory is low. Tap Prepare to retry when ready.")
+        let action = KeyboardSessionRecovery.memoryAction(
+            phase: phase, hasModel: engine != nil || prepared, releasePending: modelRelease != nil
+        )
+        guard action != .unchanged else { return }
+        endSession(unload: true, preservingResult: action.preservesResult)
+        update(action.message ?? status.text ?? "Tap Prepare to load Redux.")
     }
 
     override func textWillChange(_ textInput: UITextInput?) {
@@ -134,7 +138,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func prepare() {
-        guard visible, phase == .idle || phase == .ready else { return }
+        guard visible, KeyboardSessionRecovery.canPrepare(phase: phase, releasePending: modelRelease != nil) else { return }
         guard hasFullAccess else {
             endSession(unload: true)
             update("Enable Allow Full Access for FreeFlow in Settings. Typing still works.")
@@ -177,7 +181,7 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func recordTapped() {
         if phase == .recording { stopRecording(); return }
         if phase == .idle { prepare(); return }
-        guard phase == .ready, hasFullAccess, prepared else { return }
+        guard phase == .ready, modelRelease == nil, hasFullAccess, prepared else { return }
         let ticket = insertion.begin(context: context())
         generation = ticket
         samples.removeAll(keepingCapacity: false)
@@ -262,8 +266,8 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(text)
         inserting = false
         preview.text = ""
-        phase = .ready
-        update("Inserted · Parakeet Redux · offline")
+        phase = KeyboardSessionRecovery.phaseAfterInsertion(prepared: prepared, releasePending: modelRelease != nil)
+        update(prepared ? "Inserted · Parakeet Redux · offline" : "Inserted · Parakeet Redux · offline · tap Prepare for another dictation")
     }
 
     @objc private func cancelTapped() {
@@ -282,33 +286,38 @@ final class KeyboardViewController: UIInputViewController {
         update(error.localizedDescription)
     }
 
-    private func endSession(unload: Bool) {
+    private func endSession(unload: Bool, preservingResult: Bool = false) {
         // A cancelled adapter operation releases its session. Do not leave the
         // UI marked ready, or let a delayed unload cancel a new model load.
         let mustUnload = unload || phase == .preparing || phase == .transcribing || modelRelease != nil
+        let keepsResult = preservingResult && phase == .result
+        if mustUnload { prepared = false }
+        phase = KeyboardSessionRecovery.endSession(
+            insertion: &insertion,
+            preservingResult: keepsResult,
+            prepared: prepared,
+            releasePending: mustUnload && (modelRelease != nil || engine != nil)
+        )
         generation = UUID()
-        insertion.cancel()
         operation?.cancel()
         operation = nil
         recordingDeadline?.cancel()
         recordingDeadline = nil
         capture?.cancel()
         samples.removeAll(keepingCapacity: false)
-        preview.text = ""
+        if !keepsResult { preview.text = "" }
         if mustUnload {
-            prepared = false
             let previousRelease = modelRelease
             let previousEngine = engine
             engine = nil
             if previousRelease != nil || previousEngine != nil {
                 let ticket = generation
-                phase = .releasing
                 modelRelease = Task { [weak self] in
                     await previousRelease?.value
                     await previousEngine?.unload()
                     guard let self, self.generation == ticket else { return }
                     self.modelRelease = nil
-                    self.phase = .idle
+                    self.phase = KeyboardSessionRecovery.phaseAfterModelRelease(self.phase)
                     // Preserve the cancellation/error message while enabling
                     // Prepare only after all old inference work has finished.
                     self.update(self.status.text ?? "Tap Prepare to load Redux.")
@@ -316,7 +325,6 @@ final class KeyboardViewController: UIInputViewController {
                 return
             }
         }
-        phase = prepared ? .ready : .idle
     }
 
     private func context() -> TranscriptInsertionGuard.Context {
@@ -330,10 +338,10 @@ final class KeyboardViewController: UIInputViewController {
         status.text = message
         let busy = ![Phase.idle, .ready, .result].contains(phase)
         record.setTitle(phase == .recording ? "Stop" : (prepared ? "Record" : "Prepare"), for: .normal)
-        record.isEnabled = [.idle, .ready, .recording].contains(phase)
+        record.isEnabled = modelRelease == nil && [.idle, .ready, .recording].contains(phase)
         insert.isEnabled = phase == .result
         cancel.isEnabled = (busy && phase != .releasing) || phase == .result
-        for button in typingButtons { button.isEnabled = !busy && phase != .result }
+        for button in typingButtons { button.isEnabled = (!busy || phase == .releasing) && phase != .result }
     }
 
     private func requireMemory(megabytes: Int) throws {
