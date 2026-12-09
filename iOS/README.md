@@ -90,8 +90,21 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 ### Manual device feedback — 2026-12-09
 
 - The user trusted the installed developer app, provisioned Redux and confirmed successful English dictation and insertion in the setup app's synthetic test field on the iPhone 16 Pro.
+- The user also confirmed English dictation works in Notes with the containing app force-quit and both Wi-Fi and cellular data disabled.
+- Swedish returns incorrect words under the same offline conditions. Swedish acceptance is **failing**, despite the model's documented language support; no language-quality claim is established by the English smoke test.
 - After insertion, the keyboard displayed the memory-warning recovery message. This confirms that the memory-warning path needs testing after successful results as well as during recording; it does not establish measured memory headroom or repeated-session stability.
-- Offline dictation with the containing app force-quit, Swedish evaluation, latency and peak memory measurements remain pending.
+- Repeated-session stability, a Swedish diagnosis and fix, latency and peak memory measurements remain pending.
+
+### Swedish recognition investigation — 2026-12-09
+
+The exact keyboard Redux adapter was exercised on the Mac with its pinned, SHA-256-verified model snapshot and six invented Swedish sentences synthesized locally with Alva, plus the English setup sentence synthesized with Samantha. The comparison used the existing v3 snapshot `7dd20fe6b1797d35f5e3307e8b1732d9a178edfe` with the same CPU encoder / CPU + Neural Engine configuration. These are synthetic Mac checks, not an iPhone accuracy benchmark.
+
+- Both models transcribed the English setup sentence correctly.
+- Redux changed `parkerad` to `parkerat` in the Swedish setup sentence and produced `tangentvordet` / `engöras` for `tangentbordet` / `rengöras` in another sentence. V3 recognized those words correctly on the same audio.
+- Both recognized the other four Swedish sentences correctly apart from the spelling variant `i morgon` → `imorgon`. The longest sentence was about 8.7 seconds.
+- Passing `sv` produced identical text to automatic recognition in every comparison. The runtime's hint filters writing scripts; it does not force Swedish rather than English. The keyboard is not configured to force English.
+
+This reproduces additional Redux word errors but does not explain every reported phone error or establish that replacing it with v3 will fit the keyboard's memory budget. Swedish acceptance remains open; no recognizer switch or automatic text replacement has been shipped on the basis of these samples.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
@@ -99,8 +112,8 @@ Run an installed Release build without the debugger as well as an instrumented d
 |---|---|---|
 | iPhone 16 Pro signed install | App + extension share the correct App Group | Passed; user confirmed launch and model provisioning |
 | Setup-field English smoke test | Record → Redux → Insert | User confirmed; memory-recovery message appeared afterward |
-| Cold, offline, containing app force-quit | Record → Redux → Insert in Notes | Pending |
-| Warm English and Swedish | Complete text; record WER and stop-to-insert timing separately | Pending |
+| Offline English, containing app force-quit | Record → Redux → Insert in Notes with Wi-Fi and cellular off | User confirmed; cold/warm timings not measured |
+| English and Swedish quality | Complete text; record WER and stop-to-insert timing separately | English smoke passed; Swedish wrong-word output reported; measurements pending |
 | 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |
 | At least 50 repeated recordings | No progressive footprint growth or extension termination | Pending |
 | Cancel during preparation/recording/inference | Microphone clears, result discarded, subsequent recording works | Pending |
