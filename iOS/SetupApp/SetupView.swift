@@ -2,118 +2,6 @@ import AVFAudio
 import SwiftUI
 import UIKit
 
-@MainActor
-private final class SetupModel: ObservableObject {
-    // Show the requested v3 trial first without changing the active keyboard model.
-    @Published var candidateModel: KeyboardSpeechModel = .v3
-    @Published var activeModel: KeyboardSpeechModel?
-    @Published var modelReady = false
-    @Published var busy = false
-    @Published var progress: ReduxModelInstallProgress?
-    @Published var message = "Checking local model…"
-    @Published var microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-    private var operation: Task<Void, Never>?
-    private var operationID = UUID()
-
-    func checkModel() {
-        guard !busy else { return }
-        let candidate = candidateModel
-        activeModel = try? ReduxModelStore.selectedModel()
-        modelReady = false
-        message = "Checking \(candidate.displayName)…"
-        run { [weak self] in
-            let store = try ReduxModelStore.current(model: candidate)
-            _ = try await store.verifyLocalModel()
-            self?.modelReady = true
-            self?.message = "\(candidate.displayName) is verified and ready to use offline."
-        }
-    }
-
-    func downloadAndActivate() {
-        guard !busy else { return }
-        let candidate = candidateModel
-        modelReady = false
-        let id = UUID()
-        operationID = id
-        run(id: id) { [weak self] in
-            let store = try ReduxModelStore.current(model: candidate)
-            let installer = ReduxModelInstaller(store: store)
-            _ = try await installer.install { [weak self] progress in
-                Task { @MainActor [weak self] in
-                    guard self?.operationID == id, self?.busy == true else { return }
-                    self?.progress = progress
-                    switch progress.phase {
-                    case .downloading: self?.message = "Downloading \(candidate.displayName)…"
-                    case .verifying: self?.message = "Checking downloaded files…"
-                    case .finishing: self?.message = "Finishing model installation…"
-                    }
-                }
-            }
-            self?.message = "Verifying \(candidate.displayName) before activation…"
-            try await store.activate()
-            self?.didActivate(candidate)
-        }
-    }
-
-    func activate() {
-        guard !busy, modelReady else { return }
-        let candidate = candidateModel
-        message = "Verifying \(candidate.displayName) before activation…"
-        run { [weak self] in
-            let store = try ReduxModelStore.current(model: candidate)
-            try await store.activate()
-            self?.didActivate(candidate)
-        }
-    }
-
-    private func didActivate(_ candidate: KeyboardSpeechModel) {
-        modelReady = true
-        activeModel = candidate
-        message = "\(candidate.displayName) selected. Switch away from the FreeFlow keyboard and back to load it."
-    }
-
-    func cancel() {
-        operation?.cancel()
-    }
-
-    func requestMicrophone() {
-        AVAudioApplication.requestRecordPermission { [weak self] granted in
-            Task { @MainActor [weak self] in self?.microphoneGranted = granted }
-        }
-    }
-
-    func refreshMicrophone() {
-        microphoneGranted = AVAudioApplication.shared.recordPermission == .granted
-    }
-
-    private func run(id: UUID = UUID(), action: @escaping @MainActor () async throws -> Void) {
-        operation?.cancel()
-        operationID = id
-        busy = true
-        progress = nil
-        operation = Task { [weak self] in
-            do {
-                try await action()
-            } catch {
-                guard self?.operationID == id else { return }
-                self?.modelReady = false
-                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                    self?.message = "Stopped. The keyboard's previous model selection was preserved."
-                } else if let error = error as? ReduxModelError {
-                    self?.message = error.localizedDescription
-                } else {
-                    // Do not surface OS paths, request URLs, or any user content in errors.
-                    self?.message = "Model setup failed. Check the connection and available storage, then retry."
-                }
-            }
-            guard self?.operationID == id else { return }
-            self?.busy = false
-            self?.progress = nil
-            self?.operation = nil
-        }
-    }
-}
-
 struct SetupView: View {
     @StateObject private var model = SetupModel()
     @Environment(\.scenePhase) private var scenePhase
@@ -146,7 +34,19 @@ struct SetupView: View {
                         Text("Selected for the keyboard: \(active.displayName)")
                             .font(.subheadline)
                     }
-                    Text(model.message).font(.subheadline)
+                    if let failure = model.failure {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(failure.title, systemImage: "exclamationmark.triangle.fill")
+                                .font(.headline).foregroundStyle(.red)
+                            Text(failure.detail).font(.subheadline)
+                            Text(failure.diagnostic)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        Text(model.message).font(.subheadline)
+                    }
                     if let progress = model.progress {
                         ProgressView(value: progress.fraction)
                         Text("\(ByteCountFormatter.string(fromByteCount: progress.completedBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: progress.totalBytes, countStyle: .file))")
@@ -160,11 +60,13 @@ struct SetupView: View {
                         Label("Ready for offline use", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         if model.activeModel != model.candidateModel {
-                            Button("Use \(model.candidateModel.displayName)") { model.activate() }
+                            Button("Use \(model.candidateModel.displayName)") { _ = model.activate() }
                         }
-                        Button("Verify local model") { model.checkModel() }
+                        Button("Verify local model") { _ = model.checkModel(userInitiated: true) }
                     } else {
-                        Button("Download and use \(model.candidateModel.displayName)") { model.downloadAndActivate() }
+                        Button(model.failure == nil ? "Download and use \(model.candidateModel.displayName)" : "Retry setup for \(model.candidateModel.displayName)") {
+                            _ = model.downloadAndActivate()
+                        }
                     }
                     Text("Keep this app open during setup. Download and use verifies every file before changing the keyboard's model. Cancelling keeps the previous selection.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -207,10 +109,10 @@ struct SetupView: View {
                 }
             }
             .navigationTitle("FreeFlow Setup")
-            .task { model.checkModel() }
-            .onChange(of: model.candidateModel) { _, _ in model.checkModel() }
+            .task { _ = model.checkModel() }
+            .onChange(of: model.candidateModel) { _, _ in _ = model.checkModel(userInitiated: true) }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .background { model.cancel() }
+                if phase == .background { model.cancel(reason: .background) }
                 if phase == .active { model.refreshMicrophone() }
             }
         }
