@@ -158,11 +158,32 @@ final class ModelStoreInstallerTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: stagingLink.path), outside.path)
     }
 
-    private func makeStore(bytes: Data) throws -> ReduxModelStore {
+    func testV3DownloadUsesOwnRepositoryAndPreservesReduxStaging() async throws {
+        let bytes = Data("synthetic-model-data".utf8)
+        let redux = try makeStore(bytes: bytes)
+        let v3 = try makeStore(bytes: bytes, model: .v3)
+        let reduxStage = redux.modelsRoot.appendingPathComponent(".staging-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: reduxStage, withIntermediateDirectories: true)
+        try bytes.write(to: reduxStage.appendingPathComponent("preserve.bin"))
+        let root = root!
+        let installer = ReduxModelInstaller(store: v3) { url, _ in
+            XCTAssertEqual(url.host, "huggingface.co")
+            XCTAssertTrue(url.path.hasPrefix("/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/"))
+            let temporary = root.appendingPathComponent("test-v3-download")
+            try bytes.write(to: temporary)
+            return (temporary, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let installed = try await installer.install { _ in }
+        XCTAssertEqual(installed, v3.revisionDirectory)
+        XCTAssertEqual(try Data(contentsOf: reduxStage.appendingPathComponent("preserve.bin")), bytes)
+        XCTAssertEqual(try ReduxModelStore.selectedModel(root: root), .redux, "Downloading alone must not activate a model")
+    }
+
+    private func makeStore(bytes: Data, model: KeyboardSpeechModel = .redux) throws -> ReduxModelStore {
         let file = ReduxModelManifest.File(path: "Encoder.mlmodelc/weight.bin", size: Int64(bytes.count),
                                           sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
-        return try ReduxModelStore(root: root, manifest: .init(schemaVersion: 1, id: "parakeet-redux-coreml",
-            repository: "FluidInference/parakeet-redux-coreml", revision: String(repeating: "a", count: 40),
+        return try ReduxModelStore(root: root, manifest: .init(schemaVersion: 1, id: model.modelID,
+            repository: model.repository, revision: String(repeating: "a", count: 40),
             license: "CC-BY-4.0", attribution: "Synthetic test fixture", files: [file]))
     }
 

@@ -1,6 +1,6 @@
 # FreeFlow iPhone keyboard prototype
 
-An iOS 18+ containing app and custom keyboard that run **Parakeet Redux locally inside the keyboard extension**. The containing app provisions the model and requests microphone permission; it is not an inference service. Recording uses bundled WebKit `getUserMedia` capture, native FluidAudio transcribes, and `textDocumentProxy` inserts the result. The keyboard has no model downloader, Apple Speech fallback, LLM cleanup, telemetry, transcript history, or clipboard dependency.
+An iOS 18+ containing app and custom keyboard that run **Parakeet v3 or Redux locally inside the keyboard extension**. The containing app provisions and selects the model and requests microphone permission; it is not an inference service. Recording uses bundled WebKit `getUserMedia` capture, native FluidAudio transcribes, and `textDocumentProxy` inserts the result. The keyboard has no model downloader, Apple Speech fallback, LLM cleanup, telemetry, transcript history, or clipboard dependency.
 
 This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The macOS Make build, existing Parakeet v3 adapter and optional Mac cleanup stay intact. All iOS app/UI sources live outside the Mac `Sources/` tree.
 
@@ -10,7 +10,8 @@ This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The 
 - **Final preview and explicit Insert.** Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later.
 - Memory warnings release the speech model. Completed previews remain available for explicit Insert; active dictation is cancelled with an interruption message. An idle model release shows a neutral preparation prompt, and repeated warnings do not overwrite the current status.
 - **English and Swedish**, detected by the multilingual model. No claim of measured language accuracy until device evaluation is recorded below.
-- A basic Swedish/English character layout, numbers, shift, space, delete, return and next-keyboard button work without Full Access.
+- An Apple-style Swedish/English layout has light/dark keycaps, three letter rows, number/symbol pages, shift/caps lock, delete and the host's return-key label. **FreeFlow** brands the spacebar, which still inserts one normal space. Typing and keyboard switching work without Full Access; the globe follows the host's availability. There is no predictive text or swipe typing.
+- The dictation toolbar stays compact. A transcript preview appears only when there is a result to insert.
 - Secure/phone-pad fields and apps that reject custom keyboards use Apple's keyboard.
 - Captured audio and transcripts stay in memory and are discarded after insertion, cancellation or dismissal. The temporary model downloads contain only public model files.
 
@@ -40,20 +41,23 @@ The team and physical-device validation are intentionally not invented by the pr
 
 ## Setup and offline use
 
-1. In FreeFlow, tap **Download model** while online and keep the app open. The download is **220,462,264 bytes** plus device-specific Core ML caches. Installation is explicit, cancellable and hash verified.
+1. In FreeFlow, choose **Parakeet v3** or **Parakeet Redux**, tap **Download and use**, and keep the app open while online. V3 is **483,105,645 bytes**; Redux is **220,462,264 bytes**, plus device-specific Core ML caches. Installation is explicit, cancellable and hash verified. An already-installed model can be selected with **Use** after verification.
 2. Tap **Allow microphone**.
 3. In iOS Settings → General → Keyboard → Keyboards, add **FreeFlow** and enable **Allow Full Access**. Full Access and microphone authorization are separate permissions. Full Access permits shared storage and the WebKit capture path; our keyboard does not send audio to a server.
-4. Use the app's synthetic test field to select FreeFlow with the globe key. Wait for preparation, then Record → Stop → Insert.
+4. Use the app's synthetic test field to select FreeFlow with the globe key. Wait for preparation, then Dictate → Stop → Insert. After changing models, switch away from the FreeFlow keyboard and back; the toolbar identifies the loaded model.
 5. Force-quit the containing app. Turn off Wi-Fi and cellular data (airplane mode alone may leave Wi-Fi enabled). Open Notes, choose FreeFlow and repeat. Do not relaunch the containing app during the test.
 
 Model preparation can take longer on the first load, after an update, or after iOS discards caches. It happens inside the keyboard. The UI shows preparation and does not silently use another recognizer. Insufficient memory or invalid/missing model assets produce a local error; typing remains available.
 
+Existing installs keep Redux selected until a verified alternative is explicitly activated. Both models can stay downloaded, but only one engine is loaded at a time. The setup screen initially presents v3 for the requested device trial; that picker alone does not change the keyboard's active model.
+
 ## Model and capture implementation
 
 - Runtime: FluidAudio `16780f04d2ece24f67d0fc00efccd0296491c1a8`, already pinned by the Mac PR.
-- Model: `FluidInference/parakeet-redux-coreml`, revision `8c5ef97a29cd120dc76b354b3f22b7fec3b486f9`; bundled manifest pins every file's size and SHA-256.
-- Compute: Redux encoder **CPU only**, remaining models **CPU + Neural Engine**; simulator uses CPU only. `AsrModels.loadLocal` never downloads missing assets. Each request has fresh decoder state.
-- Store: immutable revision directory in the App Group. Download to staging, validate, then rename into place. The keyboard revalidates hashes before loading; a ready marker alone never authorizes inference. Existing loaded revisions are not overwritten. This prototype requires reinstalling to repair a corrupt published revision, avoiding deletion underneath a live reader.
+- Models: `FluidInference/parakeet-redux-coreml`, revision `8c5ef97a29cd120dc76b354b3f22b7fec3b486f9`, and `FluidInference/parakeet-tdt-0.6b-v3-coreml`, revision `7dd20fe6b1797d35f5e3307e8b1732d9a178edfe`. Bundled manifests pin every file's size and SHA-256.
+- Compute: both encoders use **CPU only**, remaining models **CPU + Neural Engine**; simulator uses CPU only. `AsrModels.loadLocal` never downloads missing assets. Each request has fresh decoder state. The Mac app's existing v3 adapter and compute policy are unchanged.
+- Store: separate immutable revision directories under `Models/ParakeetRedux` and `Models/ParakeetV3` in the App Group. Download to staging, validate, then rename into place. The keyboard revalidates hashes before loading; a ready marker alone never authorizes inference. Existing loaded revisions are not overwritten. This prototype requires reinstalling to repair a corrupt published revision, avoiding deletion underneath a live reader.
+- Selection: the setup app verifies a model before atomically writing a bounded, enum-only JSON preference. A missing preference preserves Redux; malformed data fails locally. Activation never implicitly downloads or changes engines during a recording. No UserDefaults, transcript content or audio is added to shared persistence.
 - Capture: attached nonpersistent `WKWebView`, bundled HTML and no remote subresources; strict main-frame/origin permission checks, 16 kHz mono PCM, stateful FIR resampling, session/sequence validation, final-packet acknowledgment, startup/stop deadlines and heartbeat watchdog.
 - Teardown: stop media tracks and WebKit capture, cancel inference, wait for model release before another preparation. Swift cancellation cannot instantly interrupt a synchronous Core ML operation; late completions are discarded.
 - Resource checks: the initial 64 MiB load / 32 MiB inference headroom reserves are provisional admission checks, **not measured iOS limits or proof that the model fits**. Record the actual phone's memory behavior before adjusting them.
@@ -82,7 +86,8 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
 - iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
-- All **38 XCTest cases** passed on the iOS 27 simulator, including seven memory-recovery cases and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- All **58 XCTest cases** passed on the iOS 27 simulator, including model selection/isolation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- The updated shared `LocalASR` target built for macOS. Synthetic keyboard renderings were inspected in light/dark mode, including result presentation; layout checks cover widths of 320, 393 and 430 points.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
 - These automated checks do not establish physical microphone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance.
@@ -104,7 +109,7 @@ The exact keyboard Redux adapter was exercised on the Mac with its pinned, SHA-2
 - Both recognized the other four Swedish sentences correctly apart from the spelling variant `i morgon` → `imorgon`. The longest sentence was about 8.7 seconds.
 - Passing `sv` produced identical text to automatic recognition in every comparison. The runtime's hint filters writing scripts; it does not force Swedish rather than English. The keyboard is not configured to force English.
 
-This reproduces additional Redux word errors but does not explain every reported phone error or establish that replacing it with v3 will fit the keyboard's memory budget. Swedish acceptance remains open; no recognizer switch or automatic text replacement has been shipped on the basis of these samples.
+This reproduces additional Redux word errors but does not explain every reported phone error or establish that v3 will fit the keyboard's memory budget. V3 is now selectable for the user-requested physical-device comparison. Swedish acceptance remains open; no automatic transcript replacement is applied.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 

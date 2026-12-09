@@ -20,12 +20,15 @@ struct ReduxModelManifest: Codable, Equatable, Sendable {
 
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
-    static func load(bundle: Bundle = .main) throws -> Self {
-        guard let url = bundle.url(forResource: "ReduxModelManifest", withExtension: "json") else {
+    static func load(model: KeyboardSpeechModel = .redux, bundle: Bundle = .main) throws -> Self {
+        guard let url = bundle.url(forResource: model.manifestResource, withExtension: "json") else {
             throw ReduxModelError.manifestMissing
         }
         guard let data = try? Data(contentsOf: url) else { throw ReduxModelError.invalidManifest }
-        return try decode(data)
+        let manifest = try decode(data)
+        guard manifest.id == model.modelID, manifest.repository == model.repository,
+              manifest.revision == model.revision else { throw ReduxModelError.invalidManifest }
+        return manifest
     }
 
     static func decode(_ data: Data) throws -> Self {
@@ -41,8 +44,9 @@ struct ReduxModelManifest: Codable, Equatable, Sendable {
         func hexadecimal(_ value: String, count: Int) -> Bool {
             value.count == count && value.allSatisfy { "0123456789abcdef".contains($0) }
         }
-        guard schemaVersion == 1, id == "parakeet-redux-coreml",
-              repository == "FluidInference/parakeet-redux-coreml",
+        guard schemaVersion == 1,
+              let model = KeyboardSpeechModel.allCases.first(where: { $0.modelID == id }),
+              repository == model.repository,
               hexadecimal(revision, count: 40), !files.isEmpty, files.count <= 100,
               Set(files.map(\.path)).count == files.count else {
             throw ReduxModelError.invalidManifest
@@ -77,6 +81,7 @@ enum ReduxModelError: LocalizedError {
     case integrityFailure
     case installationInProgress
     case downloadFailed
+    case invalidSelection
 
     var errorDescription: String? {
         switch self {
@@ -87,44 +92,56 @@ enum ReduxModelError: LocalizedError {
         case .invalidManifest:
             return "The bundled model manifest is invalid. Install a complete build of FreeFlow."
         case .notInstalled:
-            return "Open FreeFlow and download the Parakeet Redux model first."
+            return "Open FreeFlow and download the selected speech model first."
         case .integrityFailure:
             return "The local model failed its integrity check. FreeFlow will not load it. Reinstall the app and download the model again."
         case .installationInProgress:
             return "A model download is already in progress."
         case .downloadFailed:
             return "The model download could not be completed. Check the connection and available storage, then retry."
+        case .invalidSelection:
+            return "The keyboard's model selection could not be read. Open FreeFlow and choose a verified model again."
         }
     }
 }
 
 struct ReduxModelStore: Sendable {
     static let readyFileName = ".freeflow-ready.json"
+    static let selectionFileName = "keyboard-model-selection.json"
     let root: URL
     let manifest: ReduxModelManifest
+    let model: KeyboardSpeechModel
 
     init(root: URL, manifest: ReduxModelManifest) throws {
         try manifest.validate()
+        guard let model = KeyboardSpeechModel.allCases.first(where: { $0.modelID == manifest.id }) else {
+            throw ReduxModelError.invalidManifest
+        }
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         self.manifest = manifest
+        self.model = model
     }
 
-    static func current(bundle: Bundle = .main) throws -> Self {
+    static func current(model: KeyboardSpeechModel = .redux, bundle: Bundle = .main) throws -> Self {
+        try Self(root: appGroupRoot(bundle: bundle), manifest: ReduxModelManifest.load(model: model, bundle: bundle))
+    }
+
+    private static func appGroupRoot(bundle: Bundle) throws -> URL {
         guard let group = bundle.object(forInfoDictionaryKey: "FreeFlowAppGroup") as? String,
               group.hasPrefix("group."), !group.contains("$("),
               let root = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
             throw ReduxModelError.appGroupUnavailable
         }
-        return try Self(root: root, manifest: ReduxModelManifest.load(bundle: bundle))
+        return root
     }
 
-    var modelsRoot: URL { root.appendingPathComponent("Models/ParakeetRedux", isDirectory: true) }
+    var modelsRoot: URL { root.appendingPathComponent("Models/\(model.storageFolder)", isDirectory: true) }
     var revisionDirectory: URL { modelsRoot.appendingPathComponent(manifest.revision, isDirectory: true) }
 
     /// The app checks the existing ancestors before it creates staging directories.
     func validateStorageLocation() throws {
         var cursor = root
-        for component in ["Models", "ParakeetRedux"] {
+        for component in ["Models", model.storageFolder] {
             cursor.appendPathComponent(component, isDirectory: true)
             do {
                 let attributes = try FileManager.default.attributesOfItem(atPath: cursor.path)
@@ -140,11 +157,58 @@ struct ReduxModelStore: Sendable {
     /// Resolves only a completed installation. Inference callers must additionally
     /// call verifyLocalModel before loading a new engine; the ready marker is not a hash cache.
     static func modelDirectory(bundle: Bundle = .main) throws -> URL {
-        try current(bundle: bundle).installedDirectory()
+        try current(model: selectedModel(bundle: bundle), bundle: bundle).installedDirectory()
     }
 
     static func verifyLocalModel(bundle: Bundle = .main) async throws -> URL {
-        try await current(bundle: bundle).verifyLocalModel()
+        try await current(model: selectedModel(bundle: bundle), bundle: bundle).verifyLocalModel()
+    }
+
+    static func selectedModel(bundle: Bundle = .main) throws -> KeyboardSpeechModel {
+        try selectedModel(root: appGroupRoot(bundle: bundle))
+    }
+
+    /// An absent preference preserves existing Redux installations. Invalid data
+    /// must not silently select a different engine or cause a network request.
+    static func selectedModel(root: URL) throws -> KeyboardSpeechModel {
+        let file = root.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(selectionFileName)
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? NSNumber, (1...1_024).contains(size.intValue) else {
+                throw ReduxModelError.invalidSelection
+            }
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            guard let data = try handle.read(upToCount: 1_025), data.count <= 1_024,
+                  let selected = try? JSONDecoder().decode(ModelSelection.self, from: data),
+                  selected.schemaVersion == 1 else { throw ReduxModelError.invalidSelection }
+            return selected.model
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return .redux
+        } catch {
+            throw ReduxModelError.invalidSelection
+        }
+    }
+
+    /// The setup app is the sole writer. Activation always rechecks the installed
+    /// bytes before atomically publishing a small preference for the keyboard.
+    func activate() async throws {
+        _ = try await verifyLocalModel()
+        try Task.checkCancellation()
+        let file = root.appendingPathComponent(Self.selectionFileName)
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw ReduxModelError.invalidSelection
+            }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // First explicit activation creates the preference.
+        }
+        let data = try JSONEncoder().encode(ModelSelection(schemaVersion: 1, model: model))
+        guard data.count <= 1_024 else { throw ReduxModelError.invalidSelection }
+        try data.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     func installedDirectory() throws -> URL {
@@ -243,5 +307,10 @@ struct ReduxModelStore: Sendable {
         let schemaVersion: Int
         let revision: String
         let manifestFingerprint: String
+    }
+
+    private struct ModelSelection: Codable {
+        let schemaVersion: Int
+        let model: KeyboardSpeechModel
     }
 }

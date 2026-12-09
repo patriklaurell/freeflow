@@ -4,6 +4,9 @@ import UIKit
 
 @MainActor
 private final class SetupModel: ObservableObject {
+    // Show the requested v3 trial first without changing the active keyboard model.
+    @Published var candidateModel: KeyboardSpeechModel = .v3
+    @Published var activeModel: KeyboardSpeechModel?
     @Published var modelReady = false
     @Published var busy = false
     @Published var progress: ReduxModelInstallProgress?
@@ -14,35 +17,59 @@ private final class SetupModel: ObservableObject {
 
     func checkModel() {
         guard !busy else { return }
+        let candidate = candidateModel
+        activeModel = try? ReduxModelStore.selectedModel()
+        modelReady = false
+        message = "Checking \(candidate.displayName)…"
         run { [weak self] in
-            _ = try await ReduxModelStore.verifyLocalModel()
+            let store = try ReduxModelStore.current(model: candidate)
+            _ = try await store.verifyLocalModel()
             self?.modelReady = true
-            self?.message = "Model verified. Dictation can run offline in the keyboard."
+            self?.message = "\(candidate.displayName) is verified and ready to use offline."
         }
     }
 
-    func download() {
+    func downloadAndActivate() {
         guard !busy else { return }
+        let candidate = candidateModel
         modelReady = false
         let id = UUID()
         operationID = id
         run(id: id) { [weak self] in
-            let store = try ReduxModelStore.current()
+            let store = try ReduxModelStore.current(model: candidate)
             let installer = ReduxModelInstaller(store: store)
             _ = try await installer.install { [weak self] progress in
                 Task { @MainActor [weak self] in
                     guard self?.operationID == id, self?.busy == true else { return }
                     self?.progress = progress
                     switch progress.phase {
-                    case .downloading: self?.message = "Downloading Parakeet Redux…"
+                    case .downloading: self?.message = "Downloading \(candidate.displayName)…"
                     case .verifying: self?.message = "Checking downloaded files…"
                     case .finishing: self?.message = "Finishing model installation…"
                     }
                 }
             }
-            self?.modelReady = true
-            self?.message = "Model verified. Dictation can run offline in the keyboard."
+            self?.message = "Verifying \(candidate.displayName) before activation…"
+            try await store.activate()
+            self?.didActivate(candidate)
         }
+    }
+
+    func activate() {
+        guard !busy, modelReady else { return }
+        let candidate = candidateModel
+        message = "Verifying \(candidate.displayName) before activation…"
+        run { [weak self] in
+            let store = try ReduxModelStore.current(model: candidate)
+            try await store.activate()
+            self?.didActivate(candidate)
+        }
+    }
+
+    private func didActivate(_ candidate: KeyboardSpeechModel) {
+        modelReady = true
+        activeModel = candidate
+        message = "\(candidate.displayName) selected. Switch away from the FreeFlow keyboard and back to load it."
     }
 
     func cancel() {
@@ -71,7 +98,7 @@ private final class SetupModel: ObservableObject {
                 guard self?.operationID == id else { return }
                 self?.modelReady = false
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                    self?.message = "Stopped. Tap Download model to start again."
+                    self?.message = "Stopped. The keyboard's previous model selection was preserved."
                 } else if let error = error as? ReduxModelError {
                     self?.message = error.localizedDescription
                 } else {
@@ -96,12 +123,29 @@ struct SetupView: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("FreeFlow runs Parakeet Redux on your iPhone. Download the model once, then record and insert English or Swedish text from the FreeFlow keyboard without a network connection.")
+                    Text("FreeFlow runs Parakeet on your iPhone. Choose a model, then record and insert English or Swedish text from the FreeFlow keyboard without a network connection.")
                     Text("This is a device prototype. Keyboard microphone access and memory limits still need testing on your iPhone.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("1. Download the model") {
-                    Text("220.5 MB · Parakeet Redux · iOS 18 or later")
+                Section("1. Choose a local model") {
+                    Picker("Model to set up", selection: $model.candidateModel) {
+                        ForEach(KeyboardSpeechModel.allCases, id: \.self) { candidate in
+                            Text(candidate.displayName).tag(candidate)
+                        }
+                    }
+                    .disabled(model.busy)
+                    Text("\(ByteCountFormatter.string(fromByteCount: model.candidateModel.downloadBytes, countStyle: .file)) · iOS 18 or later")
+                    if model.candidateModel == .v3 {
+                        Text("Try v3 for Swedish. It needs about 263 MB more storage than Redux; iPhone speed and memory use are still being evaluated.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("Redux is the smaller download. You can keep it installed while trying v3.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let active = model.activeModel {
+                        Text("Selected for the keyboard: \(active.displayName)")
+                            .font(.subheadline)
+                    }
                     Text(model.message).font(.subheadline)
                     if let progress = model.progress {
                         ProgressView(value: progress.fraction)
@@ -115,11 +159,14 @@ struct SetupView: View {
                     } else if model.modelReady {
                         Label("Ready for offline use", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                        if model.activeModel != model.candidateModel {
+                            Button("Use \(model.candidateModel.displayName)") { model.activate() }
+                        }
                         Button("Verify local model") { model.checkModel() }
                     } else {
-                        Button("Download model") { model.download() }
+                        Button("Download and use \(model.candidateModel.displayName)") { model.downloadAndActivate() }
                     }
-                    Text("Keep this app open during setup. Downloads happen only when you tap Download model; cancellation discards the unfinished download.")
+                    Text("Keep this app open during setup. Download and use verifies every file before changing the keyboard's model. Cancelling keeps the previous selection.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("2. Allow microphone access") {
@@ -153,14 +200,15 @@ struct SetupView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Model credits") {
-                    Text("Parakeet Redux by moondream (vik), based on NVIDIA Parakeet TDT v3. Core ML conversion by Fluid Inference. Licensed under CC BY 4.0.")
+                    Text("Parakeet TDT v3 by NVIDIA. Redux by moondream (vik), based on v3. Core ML conversions by Fluid Inference. Models licensed under CC BY 4.0.")
                         .font(.footnote)
-                    Link("Model and attribution", destination: URL(string: "https://huggingface.co/FluidInference/parakeet-redux-coreml/tree/8c5ef97a29cd120dc76b354b3f22b7fec3b486f9")!)
+                    Link("Selected model and attribution", destination: model.candidateModel.sourceURL)
                     Link("CC BY 4.0 license", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
                 }
             }
             .navigationTitle("FreeFlow Setup")
             .task { model.checkModel() }
+            .onChange(of: model.candidateModel) { _, _ in model.checkModel() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background { model.cancel() }
                 if phase == .active { model.refreshMicrophone() }

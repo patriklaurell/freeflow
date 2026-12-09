@@ -101,7 +101,7 @@ def target(name, sources, resources, suffix, product_type, settings, linked=Fals
 
 
 shared = paths("Shared/*.swift")
-manifest = ["Shared/ReduxModelManifest.json", "PrivacyInfo.xcprivacy"] + paths("ThirdPartyNotices/*.txt")
+manifest = paths("Shared/*ModelManifest.json") + ["PrivacyInfo.xcprivacy"] + paths("ThirdPartyNotices/*.txt")
 capture_resources = paths("Keyboard/Resources/*")
 target("FreeFlowKeyboard", shared + paths("Keyboard/*.swift"), manifest + capture_resources,
        "appex", "com.apple.product-type.app-extension", dict(
@@ -112,7 +112,7 @@ target("FreeFlowIOS", shared + paths("SetupApp/*.swift"), manifest,
        "app", "com.apple.product-type.application", dict(
            PRODUCT_BUNDLE_IDENTIFIER="$(FREEFLOW_BUNDLE_PREFIX)", INFOPLIST_FILE="SetupApp/Info.plist",
            CODE_SIGN_ENTITLEMENTS="FreeFlow.entitlements", LD_RUNPATH_SEARCH_PATHS="$(inherited) @executable_path/Frameworks"), depends=["FreeFlowKeyboard"])
-test_helpers = [p for p in ["Keyboard/TranscriptInsertionGuard.swift", "Keyboard/KeyboardSessionRecovery.swift", "Keyboard/WebAudioCapture.swift", "SetupApp/ReduxModelInstaller.swift"] if (ROOT / p).exists()]
+test_helpers = [p for p in ["Keyboard/TranscriptInsertionGuard.swift", "Keyboard/KeyboardSessionRecovery.swift", "Keyboard/KeyboardInputState.swift", "Keyboard/KeyboardSurfaceView.swift", "Keyboard/WebAudioCapture.swift", "SetupApp/ReduxModelInstaller.swift"] if (ROOT / p).exists()]
 target("FreeFlowIOSTests", shared + test_helpers + paths("Tests/*.swift"), manifest + capture_resources,
        "xctest", "com.apple.product-type.bundle.unit-test", dict(
            PRODUCT_BUNDLE_IDENTIFIER="$(FREEFLOW_BUNDLE_PREFIX).tests", GENERATE_INFOPLIST_FILE="YES",

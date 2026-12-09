@@ -31,10 +31,12 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         let result = try await transcriber.transcribe(samples: [0.25, -0.25], language: "sv")
         XCTAssertEqual(result, "Synthetic transcript")
         let count = await factory.loadCount
+        let loadedVersions = await factory.modelVersions
         let worker = await factory.sessions[0]
         let languages = await worker.languages
         let audio = await worker.recordings
         XCTAssertEqual(count, 1)
+        XCTAssertEqual(loadedVersions, ["redux"])
         XCTAssertEqual(languages, ["sv"])
         XCTAssertEqual(audio, [[0.25, -0.25]])
         await transcriber.unload()
@@ -42,11 +44,28 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(unloadCount, 1)
     }
 
+    func testV3SelectionReachesLoaderAndSurvivesUnload() async throws {
+        let factory = ReduxTestFactory()
+        let transcriber = makeTranscriber(factory, version: .v3)
+        try await transcriber.prepare()
+        try await transcriber.prepare()
+        let result = try await transcriber.transcribe(samples: [0.25, -0.25], language: "sv")
+        XCTAssertEqual(result, "Synthetic transcript")
+        await transcriber.unload()
+        try await transcriber.prepare()
+        let loadedVersions = await factory.modelVersions
+        let firstSession = await factory.sessions[0]
+        let languages = await firstSession.languages
+        XCTAssertEqual(loadedVersions, ["v3", "v3"])
+        XCTAssertEqual(languages, ["sv"])
+        await transcriber.unload()
+    }
+
     func testConcurrentOperationsAreRejected() async throws {
         let started = ReduxTestGate()
         let release = ReduxTestGate()
         let worker = ReduxTestSession(started: started, release: release)
-        let transcriber = ReduxKeyboardTranscriber(modelDirectory: directory) { _ in worker }
+        let transcriber = ReduxKeyboardTranscriber(modelDirectory: directory) { _, _ in worker }
         let recording = Task { try await transcriber.transcribe(samples: [0], language: "en") }
         await started.wait()
         await assertFailure(.busy) {
@@ -95,7 +114,7 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         let release = ReduxTestGate()
         let cancelled = ReduxTestGate()
         let worker = ReduxTestSession(started: started, release: release, cancelled: cancelled)
-        let transcriber = ReduxKeyboardTranscriber(modelDirectory: directory) { _ in worker }
+        let transcriber = ReduxKeyboardTranscriber(modelDirectory: directory) { _, _ in worker }
         let recording = Task { try await transcriber.transcribe(samples: [0]) }
         await started.wait()
         recording.cancel()
@@ -125,8 +144,19 @@ final class ReduxKeyboardTranscriberTests: XCTestCase {
         await transcriber.unload()
     }
 
-    private func makeTranscriber(_ factory: ReduxTestFactory) -> ReduxKeyboardTranscriber {
-        ReduxKeyboardTranscriber(modelDirectory: directory) { _ in try await factory.make() }
+    private func makeTranscriber(
+        _ factory: ReduxTestFactory,
+        version: ReduxKeyboardTranscriber.ModelVersion = .redux
+    ) -> ReduxKeyboardTranscriber {
+        ReduxKeyboardTranscriber(modelDirectory: directory, version: version) { _, loadedVersion in
+            let name: String
+            switch loadedVersion {
+            case .redux: name = "redux"
+            case .v3: name = "v3"
+            default: name = "unexpected model"
+            }
+            return try await factory.make(version: name)
+        }
     }
 
     private func assertFailure(
@@ -167,6 +197,7 @@ private actor ReduxTestFactory {
     private let cancelled: ReduxTestGate?
     private let failFirstLoad: Bool
     private(set) var loadCount = 0
+    private(set) var modelVersions: [String] = []
     private(set) var sessions: [ReduxTestSession] = []
 
     init(
@@ -181,8 +212,9 @@ private actor ReduxTestFactory {
         self.failFirstLoad = failFirstLoad
     }
 
-    func make() async throws -> any ReduxKeyboardSession {
+    func make(version: String) async throws -> any ReduxKeyboardSession {
         loadCount += 1
+        modelVersions.append(version)
         if failFirstLoad && loadCount == 1 {
             throw NSError(domain: "Synthetic sensitive dependency error", code: 1)
         }

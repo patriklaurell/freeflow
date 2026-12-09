@@ -18,84 +18,61 @@ final class KeyboardViewController: UIInputViewController {
     private var inserting = false
     private var prepared = false
 
-    private let status = UILabel()
-    private let preview = UITextView()
-    private let record = UIButton(type: .system)
-    private let insert = UIButton(type: .system)
-    private let cancel = UIButton(type: .system)
-    private let globe = UIButton(type: .system)
-    private var typingButtons: [UIButton] = []
-    private var shifted = false
+    private let surface = KeyboardSurfaceView()
+    private var inputState = KeyboardInputState()
+    private var heightConstraint: NSLayoutConstraint?
+    private var previewText = ""
+    private var selectedModel: KeyboardSpeechModel = .redux
+    private var engineModel: KeyboardSpeechModel?
+    private var readyStatus: String { "\(selectedModel.displayName) · On device" }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         capture = WebAudioCapture(webViewHost: view)
-        view.backgroundColor = .systemBackground
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        surface.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(surface)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6)
+            surface.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            surface.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            surface.topAnchor.constraint(equalTo: view.topAnchor),
+            surface.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-        let height = view.heightAnchor.constraint(equalToConstant: 330)
+        let height = view.heightAnchor.constraint(equalToConstant: surface.preferredHeight)
         height.priority = .defaultHigh
         height.isActive = true
-        status.font = .preferredFont(forTextStyle: .caption1)
-        status.numberOfLines = 2
-        status.accessibilityIdentifier = "dictationStatus"
-        stack.addArrangedSubview(status)
-        preview.isEditable = false
-        preview.isSelectable = false
-        preview.font = .preferredFont(forTextStyle: .body)
-        preview.backgroundColor = .secondarySystemBackground
-        preview.layer.cornerRadius = 8
-        preview.accessibilityIdentifier = "transcriptPreview"
-        preview.heightAnchor.constraint(equalToConstant: 62).isActive = true
-        stack.addArrangedSubview(preview)
-        let actions = UIStackView(arrangedSubviews: [record, insert, cancel])
-        actions.distribution = .fillEqually
-        record.addTarget(self, action: #selector(recordTapped), for: .touchUpInside)
-        insert.setTitle("Insert", for: .normal)
-        insert.addTarget(self, action: #selector(insertTapped), for: .touchUpInside)
-        cancel.setTitle("Cancel", for: .normal)
-        cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
-        stack.addArrangedSubview(actions)
-        for row in ["qwertyuiopå", "asdfghjklöä", "zxcvbnm,.", "1234567890"] {
-            let keys = UIStackView()
-            keys.spacing = 3
-            keys.distribution = .fillEqually
-            for character in row {
-                let text = String(character)
-                let button = makeKey(text) { [weak self] in
-                    guard let self else { return }
-                    self.type(self.shifted ? text.uppercased() : text)
-                }
-                keys.addArrangedSubview(button)
+        heightConstraint = height
+        surface.onAction = { [weak self] action in self?.handle(action) }
+        surface.onInputModeList = { [weak self] sender, event in
+            guard let self else { return }
+            if self.phase != .idle && self.phase != .releasing {
+                self.endSession(unload: true)
+                self.update("Tap Prepare to dictate.")
             }
-            stack.addArrangedSubview(keys)
+            self.handleInputModeList(from: sender, with: event)
         }
-        globe.setTitle("🌐", for: .normal)
-        globe.accessibilityLabel = "Next keyboard"
-        globe.addTarget(self, action: #selector(nextKeyboard), for: .touchUpInside)
-        let bottom = UIStackView(arrangedSubviews: [
-            globe,
-            makeKey("⇧") { [weak self] in
-                guard let self else { return }
-                self.shifted.toggle()
-                self.updateKeyLabels()
-            },
-            makeKey("Space") { [weak self] in self?.type(" ") },
-            makeKey("⌫") { [weak self] in self?.textDocumentProxy.deleteBackward() },
-            makeKey("Return") { [weak self] in self?.type("\n") }
-        ])
-        bottom.distribution = .fillEqually
-        stack.addArrangedSubview(bottom)
-        update("Open FreeFlow once to download Redux and set up the microphone.")
+        update("Open FreeFlow to set up dictation.")
+        refreshTypingTraits()
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        refreshTypingTraits()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        surface.bottomInset = view.safeAreaInsets.bottom
+        heightConstraint?.constant = surface.preferredHeight
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        refreshTypingTraits()
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        refreshTypingTraits()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -108,7 +85,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         visible = false
         endSession(unload: true)
-        update("Tap Prepare to load Redux.")
+        update("Tap Prepare to dictate.")
     }
 
     override func didReceiveMemoryWarning() {
@@ -118,7 +95,7 @@ final class KeyboardViewController: UIInputViewController {
         )
         guard action != .unchanged else { return }
         endSession(unload: true, preservingResult: action.preservesResult)
-        update(action.message ?? status.text ?? "Tap Prepare to load Redux.")
+        update(action.message ?? surface.currentStatus ?? "Tap Prepare to dictate.")
     }
 
     override func textWillChange(_ textInput: UITextInput?) {
@@ -149,26 +126,39 @@ final class KeyboardViewController: UIInputViewController {
             update("Open FreeFlow and allow microphone access before dictating.")
             return
         }
-        if prepared { phase = .ready; update("Parakeet Redux · English / Swedish · offline · up to 14 seconds"); return }
+        if prepared { phase = .ready; update(readyStatus); return }
         let ticket = UUID()
         generation = ticket
         phase = .preparing
-        update("Preparing the local Redux model…")
+        update("Preparing dictation…")
         operation = Task { [weak self] in
             guard let self else { return }
             do {
                 try self.requireMemory(megabytes: 64)
-                let directory = try await ReduxModelStore.verifyLocalModel()
+                let selected = try ReduxModelStore.selectedModel()
+                self.selectedModel = selected
+                self.update("Preparing \(selected.displayName)…")
+                let store = try ReduxModelStore.current(model: selected)
+                let directory = try await store.verifyLocalModel()
                 try Task.checkCancellation()
                 guard self.visible, self.generation == ticket else { return }
-                let transcriber = self.engine ?? ReduxKeyboardTranscriber(modelDirectory: directory)
+                if let previous = self.engine, self.engineModel != selected {
+                    await previous.unload()
+                    try Task.checkCancellation()
+                    guard self.visible, self.generation == ticket else { return }
+                    self.engine = nil
+                }
+                let transcriber = self.engine ?? ReduxKeyboardTranscriber(
+                    modelDirectory: directory, version: selected == .v3 ? .v3 : .redux
+                )
                 self.engine = transcriber
+                self.engineModel = selected
                 try await transcriber.prepare()
                 try Task.checkCancellation()
                 guard self.visible, self.generation == ticket else { return }
                 self.prepared = true
                 self.phase = .ready
-                self.update("Parakeet Redux · English / Swedish · offline · up to 14 seconds")
+                self.update(self.readyStatus)
             } catch {
                 guard self.generation == ticket else { return }
                 self.phase = .idle
@@ -186,7 +176,7 @@ final class KeyboardViewController: UIInputViewController {
         generation = ticket
         samples.removeAll(keepingCapacity: false)
         samples.reserveCapacity(ReduxKeyboardTranscriber.maximumSampleCount)
-        preview.text = ""
+        previewText = ""
         phase = .starting
         update("Starting microphone…")
         operation = Task { [weak self] in
@@ -200,7 +190,7 @@ final class KeyboardViewController: UIInputViewController {
                 try Task.checkCancellation()
                 guard self.insertion.accepts(ticket), self.visible else { return }
                 self.phase = .recording
-                self.update("Recording · tap Stop when finished · maximum 14 seconds")
+                self.update("Listening · up to 14 seconds")
                 self.recordingDeadline = Task { [weak self] in
                     do { try await Task.sleep(nanoseconds: 14_000_000_000) } catch { return }
                     guard let self, self.insertion.accepts(ticket) else { return }
@@ -248,9 +238,9 @@ final class KeyboardViewController: UIInputViewController {
                     throw KeyboardError.noAudio
                 }
                 guard self.insertion.finish(result, session: ticket) else { return }
-                self.preview.text = result
+                self.previewText = result
                 self.phase = .result
-                self.update("Parakeet Redux · on-device result · tap Insert")
+                self.update("Ready to insert")
             } catch { self.captureFailed(error, ticket: ticket) }
         }
     }
@@ -265,19 +255,14 @@ final class KeyboardViewController: UIInputViewController {
         inserting = true
         textDocumentProxy.insertText(text)
         inserting = false
-        preview.text = ""
+        previewText = ""
         phase = KeyboardSessionRecovery.phaseAfterInsertion(prepared: prepared, releasePending: modelRelease != nil)
-        update(prepared ? "Inserted · Parakeet Redux · offline" : "Inserted · Parakeet Redux · offline · tap Prepare for another dictation")
+        update(prepared ? "Inserted · \(selectedModel.displayName)" : "Inserted · tap Prepare to dictate again")
     }
 
     @objc private func cancelTapped() {
         endSession(unload: phase == .preparing || phase == .transcribing)
         update("Cancelled. Audio and transcript discarded.")
-    }
-
-    @objc private func nextKeyboard() {
-        endSession(unload: true)
-        advanceToNextInputMode()
     }
 
     private func captureFailed(_ error: Error, ticket: UUID) {
@@ -305,11 +290,12 @@ final class KeyboardViewController: UIInputViewController {
         recordingDeadline = nil
         capture?.cancel()
         samples.removeAll(keepingCapacity: false)
-        if !keepsResult { preview.text = "" }
+        if !keepsResult { previewText = "" }
         if mustUnload {
             let previousRelease = modelRelease
             let previousEngine = engine
             engine = nil
+            engineModel = nil
             if previousRelease != nil || previousEngine != nil {
                 let ticket = generation
                 modelRelease = Task { [weak self] in
@@ -320,7 +306,7 @@ final class KeyboardViewController: UIInputViewController {
                     self.phase = KeyboardSessionRecovery.phaseAfterModelRelease(self.phase)
                     // Preserve the cancellation/error message while enabling
                     // Prepare only after all old inference work has finished.
-                    self.update(self.status.text ?? "Tap Prepare to load Redux.")
+                    self.update(self.surface.currentStatus ?? "Tap Prepare to dictate.")
                 }
                 return
             }
@@ -335,13 +321,54 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func update(_ message: String) {
-        status.text = message
         let busy = ![Phase.idle, .ready, .result].contains(phase)
-        record.setTitle(phase == .recording ? "Stop" : (prepared ? "Record" : "Prepare"), for: .normal)
-        record.isEnabled = modelRelease == nil && [.idle, .ready, .recording].contains(phase)
-        insert.isEnabled = phase == .result
-        cancel.isEnabled = (busy && phase != .releasing) || phase == .result
-        for button in typingButtons { button.isEnabled = (!busy || phase == .releasing) && phase != .result }
+        surface.render(.init(
+            status: message,
+            primaryTitle: phase == .recording ? "Stop" : (prepared ? "Dictate" : "Prepare"),
+            primarySymbol: phase == .recording ? "stop.fill" : "mic.fill",
+            primaryEnabled: modelRelease == nil && [.idle, .ready, .recording].contains(phase),
+            showsCancel: (busy && phase != .releasing) || phase == .result,
+            showsInsert: phase == .result,
+            typingEnabled: (!busy || phase == .releasing) && phase != .result,
+            previewText: phase == .result ? previewText : nil
+        ))
+        heightConstraint?.constant = surface.preferredHeight
+    }
+
+    private func refreshTypingTraits() {
+        switch textDocumentProxy.keyboardAppearance ?? .default {
+        case .dark: overrideUserInterfaceStyle = .dark
+        case .light: overrideUserInterfaceStyle = .light
+        default: overrideUserInterfaceStyle = .unspecified
+        }
+        inputState.updateCapitalization(textDocumentProxy.autocapitalizationType ?? .sentences,
+                                        before: textDocumentProxy.documentContextBeforeInput)
+        surface.setInputState(inputState, needsGlobe: needsInputModeSwitchKey,
+                              returnLabel: KeyboardInputState.returnLabel(textDocumentProxy.returnKeyType ?? .default))
+    }
+
+    private func handle(_ action: KeyboardInputState.Action) {
+        switch action {
+        case .dictate: recordTapped()
+        case .insert: insertTapped()
+        case .cancel: cancelTapped()
+        case .shift:
+            inputState.tapShift(at: CACurrentMediaTime())
+            refreshTypingTraits()
+        case .changePage:
+            inputState.togglePage()
+            refreshTypingTraits()
+        case .changeSymbols:
+            inputState.toggleSymbols()
+            refreshTypingTraits()
+        case .delete:
+            textDocumentProxy.deleteBackward()
+            refreshTypingTraits()
+        case .text(let value): type(inputState.displayed(value))
+        case .space, .returnKey:
+            // One control event, one literal insertion: Return never submits twice.
+            if let text = action.literalText { type(text) }
+        }
     }
 
     private func requireMemory(megabytes: Int) throws {
@@ -352,26 +379,11 @@ final class KeyboardViewController: UIInputViewController {
         #endif
     }
 
-    private func makeKey(_ title: String, action: @escaping () -> Void) -> UIButton {
-        let button = UIButton(type: .system)
-        button.setTitle(title, for: .normal)
-        button.backgroundColor = .secondarySystemBackground
-        button.layer.cornerRadius = 5
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
-        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        typingButtons.append(button)
-        return button
+    private func type(_ text: String) {
+        textDocumentProxy.insertText(text)
+        inputState.didInsertLiteral()
+        refreshTypingTraits()
     }
-
-    private func updateKeyLabels() {
-        for button in typingButtons {
-            guard let label = button.title(for: .normal), label.count == 1,
-                  label.first?.isLetter == true else { continue }
-            button.setTitle(shifted ? label.uppercased() : label.lowercased(), for: .normal)
-        }
-    }
-
-    private func type(_ text: String) { textDocumentProxy.insertText(text) }
 
     private enum KeyboardError: LocalizedError {
         case memory, noAudio, accessChanged

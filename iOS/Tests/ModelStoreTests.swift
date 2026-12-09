@@ -108,11 +108,119 @@ final class ModelStoreTests: XCTestCase {
         }
     }
 
-    private func fixture(publish: Bool = true) throws -> ReduxModelStore {
+    func testBundledV3ManifestUsesPinnedAssetsAndSeparateIdentity() throws {
+        #if SWIFT_PACKAGE
+        let bundle = Bundle.module
+        #else
+        let bundle = Bundle(for: Self.self)
+        #endif
+        let bundled = try ReduxModelManifest.load(model: .v3, bundle: bundle)
+        XCTAssertEqual(bundled.id, KeyboardSpeechModel.v3.modelID)
+        XCTAssertEqual(bundled.repository, KeyboardSpeechModel.v3.repository)
+        XCTAssertEqual(bundled.revision, "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe")
+        XCTAssertEqual(bundled.files.count, 21)
+        XCTAssertEqual(bundled.totalBytes, 483_105_645)
+    }
+
+    func testMissingSelectionDefaultsToRedux() throws {
+        XCTAssertEqual(try ReduxModelStore.selectedModel(root: root), .redux)
+    }
+
+    func testVerifiedModelSelectionAndStorageAreIsolated() async throws {
+        let redux = try fixture()
+        let v3 = try fixture(model: .v3)
+        XCTAssertEqual(redux.modelsRoot.lastPathComponent, "ParakeetRedux")
+        XCTAssertEqual(v3.modelsRoot.lastPathComponent, "ParakeetV3")
+        XCTAssertNotEqual(redux.revisionDirectory, v3.revisionDirectory)
+        let reduxMarker = try Data(contentsOf: redux.revisionDirectory.appendingPathComponent(ReduxModelStore.readyFileName))
+        try await v3.activate()
+        XCTAssertEqual(try ReduxModelStore.selectedModel(root: root), .v3)
+        let verifiedRedux = try await redux.verifyLocalModel()
+        XCTAssertEqual(verifiedRedux, redux.revisionDirectory)
+        XCTAssertEqual(try Data(contentsOf: redux.revisionDirectory.appendingPathComponent(ReduxModelStore.readyFileName)), reduxMarker)
+        try await redux.activate()
+        XCTAssertEqual(try ReduxModelStore.selectedModel(root: root), .redux)
+    }
+
+    func testIncompleteAndCorruptModelCannotReplaceSelection() async throws {
+        let redux = try fixture()
+        try await redux.activate()
+        let selection = root.appendingPathComponent(ReduxModelStore.selectionFileName)
+        let original = try Data(contentsOf: selection)
+        let partial = try fixture(publish: false, model: .v3)
+        do {
+            try await partial.activate()
+            XCTFail("Incomplete model must not activate")
+        } catch ReduxModelError.notInstalled {}
+        XCTAssertEqual(try Data(contentsOf: selection), original)
+        let corrupt = try fixture(model: .v3)
+        try Data("altered-fixture".utf8).write(to: corrupt.revisionDirectory.appendingPathComponent("Encoder.mlmodelc/weights/weight.bin"))
+        do {
+            try await corrupt.activate()
+            XCTFail("Corrupt model must not activate")
+        } catch ReduxModelError.integrityFailure {}
+        XCTAssertEqual(try Data(contentsOf: selection), original)
+    }
+
+    func testInvalidSelectionFailsClosed() throws {
+        let file = root.appendingPathComponent(ReduxModelStore.selectionFileName)
+        let invalid = [
+            Data("{\"schemaVersion\":1,\"model\":\"other\"}".utf8),
+            Data("{\"schemaVersion\":2,\"model\":\"v3\"}".utf8),
+            Data("{}".utf8), Data(repeating: 32, count: 1_025)
+        ]
+        for data in invalid {
+            try data.write(to: file, options: .atomic)
+            XCTAssertThrowsError(try ReduxModelStore.selectedModel(root: root))
+        }
+    }
+
+    func testSelectionSymlinkIsNeverReadOrOverwritten() async throws {
+        let v3 = try fixture(model: .v3)
+        let target = root.appendingPathComponent("preserved-selection.json")
+        let original = Data("{\"schemaVersion\":1,\"model\":\"redux\"}".utf8)
+        try original.write(to: target)
+        let selection = root.appendingPathComponent(ReduxModelStore.selectionFileName)
+        try FileManager.default.createSymbolicLink(at: selection, withDestinationURL: target)
+        XCTAssertThrowsError(try ReduxModelStore.selectedModel(root: root))
+        do {
+            try await v3.activate()
+            XCTFail("A symlinked selection must not be overwritten")
+        } catch ReduxModelError.invalidSelection {}
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        try FileManager.default.removeItem(at: target)
+        XCTAssertThrowsError(try ReduxModelStore.selectedModel(root: root), "A dangling symlink is not an absent preference")
+    }
+
+    func testCancelledActivationPreservesDefault() async throws {
+        let v3 = try fixture(model: .v3)
+        let operation = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await v3.activate()
+        }
+        do {
+            try await operation.value
+            XCTFail("Cancelled verification must not activate")
+        } catch is CancellationError {}
+        XCTAssertEqual(try ReduxModelStore.selectedModel(root: root), .redux)
+    }
+
+    func testManifestCannotMixModelIdentityAndRepository() throws {
+        let good = try fixture().manifest
+        for (id, repository) in [(KeyboardSpeechModel.v3.modelID, KeyboardSpeechModel.redux.repository),
+                                 ("unknown-model", KeyboardSpeechModel.redux.repository),
+                                 (KeyboardSpeechModel.redux.modelID, "untrusted/model")] {
+            let invalid = ReduxModelManifest(schemaVersion: good.schemaVersion, id: id, repository: repository,
+                revision: good.revision, license: good.license, attribution: good.attribution, files: good.files)
+            XCTAssertThrowsError(try invalid.validate())
+        }
+    }
+
+    private func fixture(publish: Bool = true, model: KeyboardSpeechModel = .redux) throws -> ReduxModelStore {
         let bytes = Data("initial-fixture".utf8)
         let file = ReduxModelManifest.File(path: "Encoder.mlmodelc/weights/weight.bin", size: Int64(bytes.count),
                                           sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
-        let store = try ReduxModelStore(root: root, manifest: manifest(files: [file]))
+        let store = try ReduxModelStore(root: root, manifest: manifest(files: [file], model: model))
         let destination = store.revisionDirectory.appendingPathComponent(file.path)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: destination)
@@ -122,8 +230,9 @@ final class ModelStoreTests: XCTestCase {
         return store
     }
 
-    private func manifest(files: [ReduxModelManifest.File], attribution: String = "Synthetic test fixture") -> ReduxModelManifest {
-        .init(schemaVersion: 1, id: "parakeet-redux-coreml", repository: "FluidInference/parakeet-redux-coreml",
+    private func manifest(files: [ReduxModelManifest.File], attribution: String = "Synthetic test fixture",
+                          model: KeyboardSpeechModel = .redux) -> ReduxModelManifest {
+        .init(schemaVersion: 1, id: model.modelID, repository: model.repository,
               revision: String(repeating: "a", count: 40), license: "CC-BY-4.0", attribution: attribution, files: files)
     }
 }

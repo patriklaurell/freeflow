@@ -2,13 +2,25 @@
 import FluidAudio
 import Foundation
 
-/// A local-only Parakeet Redux session for short keyboard recordings.
+/// A local-only Parakeet session for short keyboard recordings.
 /// Audio must be mono Float32 at 16 kHz. The language hint filters the writing
-/// script; it does not force Redux to recognize a particular spoken language.
+/// script; it does not force recognition of a particular spoken language.
 public actor ReduxKeyboardTranscriber {
     public static let sampleRate = 16_000
     public static let maximumAudioSeconds = 14
     public static let maximumSampleCount = sampleRate * maximumAudioSeconds
+
+    public enum ModelVersion: Sendable, Equatable {
+        case redux
+        case v3
+
+        fileprivate var fluidAudioVersion: AsrModelVersion {
+            switch self {
+            case .redux: return .redux
+            case .v3: return .v3
+            }
+        }
+    }
 
     public enum Failure: LocalizedError, Equatable {
         case busy
@@ -26,8 +38,8 @@ public actor ReduxKeyboardTranscriber {
             case .invalidAudio: return "The recording contains invalid audio samples."
             case .recordingTooLong: return "This keyboard prototype supports recordings up to 14 seconds."
             case .unsupportedLanguage: return "Choose automatic, English, or Swedish transcription."
-            case .modelUnavailable: return "The local Redux model could not load. Check its download in FreeFlow."
-            case .transcriptionFailed: return "Redux could not transcribe this recording. Try again."
+            case .modelUnavailable: return "The local speech model could not load. Check its download in FreeFlow."
+            case .transcriptionFailed: return "The speech model could not transcribe this recording. Try again."
             }
         }
     }
@@ -43,15 +55,19 @@ public actor ReduxKeyboardTranscriber {
     }
 
     private let modelDirectory: URL
-    private let makeSession: @Sendable (URL) async throws -> any ReduxKeyboardSession
+    private let modelVersion: ModelVersion
+    private let makeSession: @Sendable (URL, AsrModelVersion) async throws -> any ReduxKeyboardSession
     private var session: (any ReduxKeyboardSession)?
     private var activeOperation: Operation?
     private var unloading: Task<Void, Never>?
     private var generation: UInt64 = 0
 
-    public init(modelDirectory: URL) {
+    public init(modelDirectory: URL, version: ModelVersion = .redux) {
         self.modelDirectory = modelDirectory
-        makeSession = { directory in try FluidReduxKeyboardSession(directory: directory) }
+        modelVersion = version
+        makeSession = { directory, version in
+            try FluidReduxKeyboardSession(directory: directory, version: version)
+        }
         // FluidAudio's debug traces may contain decoded text.
         AppLogger.minimumLevel = .fault
         AppLogger.mirrorsToConsole = false
@@ -60,9 +76,11 @@ public actor ReduxKeyboardTranscriber {
     /// Injectable only inside the module's tests; no model assets are needed.
     init(
         modelDirectory: URL,
-        makeSession: @escaping @Sendable (URL) async throws -> any ReduxKeyboardSession
+        version: ModelVersion = .redux,
+        makeSession: @escaping @Sendable (URL, AsrModelVersion) async throws -> any ReduxKeyboardSession
     ) {
         self.modelDirectory = modelDirectory
+        modelVersion = version
         self.makeSession = makeSession
     }
 
@@ -115,13 +133,14 @@ public actor ReduxKeyboardTranscriber {
         let cachedSession = session
         session = nil
         let directory = modelDirectory
+        let version = modelVersion.fluidAudioVersion
         let factory = makeSession
         // Core ML loading is synchronous. Keep it off the keyboard's main actor.
         let task = Task.detached(priority: .userInitiated) {
             var worker = cachedSession
             do {
                 try Task.checkCancellation()
-                if worker == nil { worker = try await factory(directory) }
+                if worker == nil { worker = try await factory(directory, version) }
                 try Task.checkCancellation()
                 guard let worker else { throw Failure.modelUnavailable }
                 let text: String?
@@ -175,19 +194,19 @@ protocol ReduxKeyboardSession: Sendable {
 private actor FluidReduxKeyboardSession: ReduxKeyboardSession {
     private var manager: AsrManager?
 
-    init(directory: URL) throws {
+    init(directory: URL, version: AsrModelVersion) throws {
         let configuration = MLModelConfiguration()
         #if targetEnvironment(simulator)
         configuration.computeUnits = .cpuOnly
         #else
         configuration.computeUnits = .cpuAndNeuralEngine
         #endif
-        // Explicit CPU encoder reproduces the measured iPhone 16 Pro Redux
-        // path and avoids the much longer first ANE compile for ternary weights.
+        // Keep both models on the same CPU-encoder profile used for Redux on
+        // iPhone 16 Pro. This also avoids Redux's long first ANE compile.
         // loadLocal fails locally; it never calls FluidAudio's model downloader.
         let models = try AsrModels.loadLocal(
             from: directory,
-            version: .redux,
+            version: version,
             configuration: configuration,
             encoderComputeUnits: .cpuOnly
         )
