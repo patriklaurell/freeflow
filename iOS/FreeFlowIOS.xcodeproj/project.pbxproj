@@ -616,6 +616,22 @@
 			"attributes" = {
 				"BuildIndependentTargetsInParallel" = "YES";
 				"LastUpgradeCheck" = "2700";
+				"TargetAttributes" = {
+					"E686157CA9708DB814C9C4BA" = {
+						"SystemCapabilities" = {
+							"com.apple.ApplicationGroups.iOS" = {
+								"enabled" = "1";
+							};
+						};
+					};
+					"F16B41E6BF17D687E53855FC" = {
+						"SystemCapabilities" = {
+							"com.apple.ApplicationGroups.iOS" = {
+								"enabled" = "1";
+							};
+						};
+					};
+				};
 			};
 			"buildConfigurationList" = "F18B2E2B58D732576C505B36";
 			"compatibilityVersion" = "Xcode 14.0";

@@ -31,9 +31,9 @@ For a physical device:
 
 1. Open `iOS/FreeFlowIOS.xcodeproj` and select the `FreeFlowIOS` scheme.
 2. Select the same development team for the app and keyboard targets. Enable Developer Mode on the iPhone and connect/trust it.
-3. Both targets require the same App Group. Defaults in `Configuration.xcconfig` are app `com.patriklaurell.freeflow.ios`, keyboard `.keyboard`, and group `group.com.patriklaurell.freeflow.ios`. If needed, set `FREEFLOW_BUNDLE_PREFIX` to a prefix your team owns; the group is derived from it. Ensure the App Group is registered for both identifiers.
-4. Keep team-specific overrides in ignored `iOS/Signing.xcconfig`, or select signing settings locally. Do not commit certificates, provisioning profiles, account details or private signing material.
-5. Run the app on the iPhone. Permission prompts occur only when the user taps **Allow microphone** or **Record**.
+3. Both targets require the same App Group. Defaults are app `com.patriklaurell.freeflow.ios`, keyboard `.keyboard`, and group `group.com.patriklaurell.freeflow.ios`. If needed, set `FREEFLOW_BUNDLE_PREFIX` to a prefix your team owns. To change the group, update its literal value in **both** `FreeFlow.entitlements` and `Configuration.xcconfig`, and register/select it for both targets. Xcode provisioning did not expand a custom build variable inside the group entitlement; the generator checks these literal values match.
+4. Keep `DEVELOPMENT_TEAM = YOURTEAMID` in ignored `iOS/Signing.xcconfig`, which `Configuration.xcconfig` includes automatically, or select signing settings locally. Do not commit certificates, provisioning profiles, account details or private signing material.
+5. Run the app on the iPhone. If iOS reports an untrusted developer, open Settings → General → VPN & Device Management → Developer App, select your developer identity and tap **Trust**. Permission prompts occur only when the user taps **Allow microphone** or **Record**.
 
 The team and physical-device validation are intentionally not invented by the project. A simulator build does not prove keyboard capture, ANE execution, extension memory limits or device signing.
 
@@ -80,17 +80,17 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
-- iOS Simulator Debug build and physical-device arm64 Release build passed. The latter is unsigned until a development team is selected.
+- iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
 - All **31 XCTest cases** passed on the iOS 27 simulator, including the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
-- No physical iPhone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance has been established by these checks. The connected iPhone still requires Developer Mode and a signing team before installation.
+- No physical iPhone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance has been established by these checks. Initial launch requires trusting the developer identity in iOS Settings; this user step and the offline acceptance test remain pending.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
 | Check | Required result | Status |
 |---|---|---|
-| iPhone 16 Pro signed install | App + extension share the correct App Group | Pending device/team |
+| iPhone 16 Pro signed install | App + extension share the correct App Group | Passed installation and profile checks; developer trust pending |
 | Cold, offline, containing app force-quit | Record → Redux → Insert in Notes | Pending |
 | Warm English and Swedish | Complete text; record WER and stop-to-insert timing separately | Pending |
 | 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |

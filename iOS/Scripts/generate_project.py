@@ -7,11 +7,20 @@ The macOS Make build is independent. Run this after adding iOS source files;
 import argparse
 import hashlib
 import json
+import plistlib
+import re
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 objects = {}
+
+# Provisioning happens before entitlement-file build-variable expansion. Keep
+# the group literal, matching the Info.plist build setting used at runtime.
+groups = plistlib.loads((ROOT / "FreeFlow.entitlements").read_bytes())["com.apple.security.application-groups"]
+group_setting = re.search(r"^FREEFLOW_APP_GROUP\s*=\s*(\S+)\s*$", (ROOT / "Configuration.xcconfig").read_text(), re.M)
+if len(groups) != 1 or not group_setting or groups[0] != group_setting.group(1) or "$" in groups[0] or not groups[0].startswith("group."):
+    sys.exit("Use the same literal App Group in FreeFlow.entitlements and Configuration.xcconfig")
 
 
 def ident(label):
@@ -112,7 +121,11 @@ target("FreeFlowIOSTests", shared + test_helpers + paths("Tests/*.swift"), manif
 
 product_group = obj("products", "PBXGroup", children=products, name="Products", sourceTree="<group>")
 group = obj("group", "PBXGroup", children=list(files.values()) + [product_group], sourceTree="<group>")
-project = obj("project", "PBXProject", attributes={"BuildIndependentTargetsInParallel": "YES", "LastUpgradeCheck": "2700"},
+project = obj("project", "PBXProject", attributes={
+                  "BuildIndependentTargetsInParallel": "YES", "LastUpgradeCheck": "2700",
+                  "TargetAttributes": {target_ids[name]: {
+                      "SystemCapabilities": {"com.apple.ApplicationGroups.iOS": {"enabled": "1"}}
+                  } for name in ["FreeFlowIOS", "FreeFlowKeyboard"]}},
               buildConfigurationList=configurations("project-config", {"ALWAYS_SEARCH_USER_PATHS": "NO", "ENABLE_STRICT_OBJC_MSGSEND": "YES"}),
               compatibilityVersion="Xcode 14.0", developmentRegion="en", hasScannedForEncodings="0", knownRegions=["en", "Base"],
               mainGroup=group, packageReferences=[package], productRefGroup=product_group, projectDirPath="", projectRoot="", targets=targets)
