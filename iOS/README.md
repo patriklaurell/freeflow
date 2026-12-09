@@ -7,11 +7,11 @@ This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The 
 ## Prototype boundaries
 
 - **14 seconds maximum per recording.** The timer/sample cap stops automatically. This keeps each request inside Redux's single-pass window; longer recordings are future work.
-- **Final preview and explicit Insert.** Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later.
-- Memory warnings release the speech model. Completed previews remain available for explicit Insert; active dictation is cancelled with an interruption message. An idle model release shows a neutral preparation prompt, and repeated warnings do not overwrite the current status.
+- **Automatic insertion after transcription.** Tap Dictate, speak, then Stop; the completed transcript is inserted into the unchanged target field without another tap. Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later. No Return key or send action is generated.
+- Memory warnings release the speech model and cancel active dictation with an interruption message. Already inserted text remains in the host field. An idle model release shows a neutral preparation prompt, and repeated warnings do not overwrite the current status.
 - **English and Swedish**, detected by the multilingual model. No claim of measured language accuracy until device evaluation is recorded below.
 - An Apple-style Swedish/English layout has light/dark keycaps, three letter rows, number/symbol pages, shift/caps lock, delete and the host's return-key label. **FreeFlow** brands the spacebar, which still inserts one normal space. Typing and keyboard switching work without Full Access; the globe follows the host's availability. There is no predictive text or swipe typing.
-- The dictation toolbar stays compact. A transcript preview appears only when there is a result to insert.
+- The dictation toolbar stays compact and returns to Dictate after insertion.
 - Secure/phone-pad fields and apps that reject custom keyboards use Apple's keyboard.
 - Captured audio and transcripts stay in memory and are discarded after insertion, cancellation or dismissal. The temporary model downloads contain only public model files.
 
@@ -44,7 +44,7 @@ The team and physical-device validation are intentionally not invented by the pr
 1. In FreeFlow, choose **Parakeet v3** or **Parakeet Redux**, tap **Download and use**, and keep the app open while online. V3 is **483,105,645 bytes**; Redux is **220,462,264 bytes**, plus device-specific Core ML caches. Installation is explicit, cancellable and hash verified. An already-installed model can be selected with **Use** after verification.
 2. Tap **Allow microphone**.
 3. In iOS Settings → General → Keyboard → Keyboards, add **FreeFlow** and enable **Allow Full Access**. Full Access and microphone authorization are separate permissions. Full Access permits shared storage and the WebKit capture path; our keyboard does not send audio to a server.
-4. Use the app's synthetic test field to select FreeFlow with the globe key. Wait for preparation, then Dictate → Stop → Insert. After changing models, switch away from the FreeFlow keyboard and back; the toolbar identifies the loaded model.
+4. Use the app's synthetic test field to select FreeFlow with the globe key. Wait for preparation, then tap **Dictate** in FreeFlow's top toolbar and tap **Stop** when finished. The completed text inserts automatically. After changing models, switch away from the FreeFlow keyboard and back; the toolbar identifies the loaded model.
 5. Force-quit the containing app. Turn off Wi-Fi and cellular data (airplane mode alone may leave Wi-Fi enabled). Open Notes, choose FreeFlow and repeat. Do not relaunch the containing app during the test.
 
 Model preparation can take longer on the first load, after an update, or after iOS discards caches. It happens inside the keyboard. The UI shows preparation and does not silently use another recognizer. Insufficient memory or invalid/missing model assets produce a local error; typing remains available.
@@ -86,7 +86,7 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
 - iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
-- All **77 XCTest cases** passed on the iOS 27 simulator, including multi-chunk integrity checking and cancellation, model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- All **81 XCTest cases** passed on the iOS 27 simulator, including automatic-insertion guards, multi-chunk integrity checking and cancellation, model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
 - The updated shared `LocalASR` target built for macOS. Synthetic keyboard renderings were inspected in light/dark mode, including result presentation; layout checks cover widths of 320, 393 and 430 points.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
@@ -122,6 +122,10 @@ Explicit downloads now recover markerless incomplete folders only after a replac
 The hash verifier read files in 1 MiB chunks, but Foundation's autoreleased backing buffers accumulated across the detached task. A production-code Mac probe verified all 483,105,645 pinned v3 bytes without loading Core ML: physical footprint rose from 2.25 MiB to a sampled peak of 466.22 MiB. Enclosing each read and SHA-256 update in an autorelease pool reduced the patched production peak to 5.64 MiB (2.27 MiB baseline), with the same full-file integrity checks. Measurements used `task_info(TASK_VM_INFO).phys_footprint` sampled every 2 ms; they are host measurements, not iPhone inference limits.
 
 The fix preserves per-load hashing and cancellation. Regression tests verify a multi-chunk file, reject same-length corruption in a later chunk, and check cancellation. Keyboard status and memory errors now distinguish **checking model files** from **loading the selected model**. Memory warnings still cancel active work; the guard and model compute policy were not relaxed. The signed update installed and launched successfully; the user then confirmed the FreeFlow flow and v3 Swedish offline acceptance described above.
+
+### Automatic insertion
+
+After the successful v3 device test, the user requested automatic insertion. Completion now checks the current document, surrounding text and selection, consumes the recording ticket, and inserts synchronously on the main actor. There is no suspension between that final check and the host call. The existing reentrancy flag prevents host callbacks caused by insertion from invalidating that insertion. A changed target discards the result instead of inserting into another field. Regression tests cover duplicates, cancellation, superseded recordings and each context mismatch. The previous device acceptance used explicit Insert; the updated automatic flow needs a fresh device check.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 

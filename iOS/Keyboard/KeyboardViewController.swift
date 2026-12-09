@@ -250,10 +250,14 @@ final class KeyboardViewController: UIInputViewController {
                 guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw KeyboardError.noAudio
                 }
-                guard self.insertion.finish(result, session: ticket) else { return }
-                self.previewText = result
-                self.phase = .result
-                self.update("Ready to insert")
+                guard let text = self.insertion.finishAndConsume(result, session: ticket, context: self.context()) else {
+                    self.endSession(unload: false)
+                    self.update("The target changed. Record again in the current field.")
+                    return
+                }
+                // No suspension between validating the current field, consuming
+                // the session and inserting. The host can call back reentrantly.
+                self.insertTranscript(text)
             } catch { self.captureFailed(error, ticket: ticket) }
         }
     }
@@ -265,6 +269,10 @@ final class KeyboardViewController: UIInputViewController {
             update("The target changed. Record again in the current field.")
             return
         }
+        insertTranscript(text)
+    }
+
+    private func insertTranscript(_ text: String) {
         inserting = true
         textDocumentProxy.insertText(text)
         inserting = false

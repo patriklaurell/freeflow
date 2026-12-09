@@ -90,7 +90,7 @@ struct SetupView: View {
                     }
                 }
                 Section("4. Try dictation") {
-                    Text("Tap below, hold the globe key, and choose FreeFlow. Record a short sentence, stop, then insert the result.")
+                    Text("Tap below, hold the globe key, and choose FreeFlow. Tap Dictate in the top toolbar, speak, then tap Stop. FreeFlow inserts the text automatically when transcription finishes.")
                     TextField("Dictated text appears here", text: $sampleText, axis: .vertical)
                         .lineLimit(3...8)
                         .autocorrectionDisabled()
