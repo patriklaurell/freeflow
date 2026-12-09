@@ -125,7 +125,7 @@ The fix preserves per-load hashing and cancellation. Regression tests verify a m
 
 ### Automatic insertion
 
-After the successful v3 device test, the user requested automatic insertion. Completion now checks the current document, surrounding text and selection, consumes the recording ticket, and inserts synchronously on the main actor. There is no suspension between that final check and the host call. The existing reentrancy flag prevents host callbacks caused by insertion from invalidating that insertion. A changed target discards the result instead of inserting into another field. Regression tests cover duplicates, cancellation, superseded recordings and each context mismatch. The previous device acceptance used explicit Insert; the updated automatic flow needs a fresh device check.
+After the successful v3 device test, the user requested automatic insertion. Completion now checks the current document, surrounding text and selection, consumes the recording ticket, and inserts synchronously on the main actor. There is no suspension between that final check and the host call. The existing reentrancy flag prevents host callbacks caused by insertion from invalidating that insertion. A changed target discards the result instead of inserting into another field. Regression tests cover duplicates, cancellation, superseded recordings and each context mismatch. The signed update installed and launched successfully, and the user confirmed that Dictate → Stop now inserts automatically without an Insert tap. The prior Swedish offline acceptance used explicit Insert; offline conditions were not separately restated for this automatic-insertion check.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
@@ -133,6 +133,7 @@ Run an installed Release build without the debugger as well as an instrumented d
 |---|---|---|
 | iPhone 16 Pro signed install | App + extension share the correct App Group | Passed; user confirmed launch and model provisioning |
 | FreeFlow dictation and insertion | FreeFlow Dictate → Parakeet preview → Insert | User confirmed after preparation memory fix |
+| Automatic insertion | FreeFlow Dictate → Stop → text in the same field, without Insert tap | User confirmed on the updated build |
 | Offline English, containing app force-quit | FreeFlow Dictate → Parakeet preview → Insert in Notes with Wi-Fi and cellular off | Unverified; previous report used Apple Dictation |
 | Offline Swedish, containing app force-quit | v3 in Notes with Wi-Fi and cellular off, FreeFlow's own controls | User confirmed after preparation memory fix |
 | English and Swedish quality | Complete text; record WER and stop-to-insert timing separately | v3 Swedish smoke user-confirmed; quantitative quality and English FreeFlow check pending |
