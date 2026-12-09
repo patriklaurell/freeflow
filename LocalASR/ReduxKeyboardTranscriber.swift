@@ -1,0 +1,221 @@
+@preconcurrency import CoreML
+import FluidAudio
+import Foundation
+
+/// A local-only Parakeet Redux session for short keyboard recordings.
+/// Audio must be mono Float32 at 16 kHz. The language hint filters the writing
+/// script; it does not force Redux to recognize a particular spoken language.
+public actor ReduxKeyboardTranscriber {
+    public static let sampleRate = 16_000
+    public static let maximumAudioSeconds = 14
+    public static let maximumSampleCount = sampleRate * maximumAudioSeconds
+
+    public enum Failure: LocalizedError, Equatable {
+        case busy
+        case emptyAudio
+        case invalidAudio
+        case recordingTooLong
+        case unsupportedLanguage
+        case modelUnavailable
+        case transcriptionFailed
+
+        public var errorDescription: String? {
+            switch self {
+            case .busy: return "The speech model is still finishing another operation. Try again."
+            case .emptyAudio: return "No audio was recorded."
+            case .invalidAudio: return "The recording contains invalid audio samples."
+            case .recordingTooLong: return "This keyboard prototype supports recordings up to 14 seconds."
+            case .unsupportedLanguage: return "Choose automatic, English, or Swedish transcription."
+            case .modelUnavailable: return "The local Redux model could not load. Check its download in FreeFlow."
+            case .transcriptionFailed: return "Redux could not transcribe this recording. Try again."
+            }
+        }
+    }
+
+    private struct Outcome: Sendable {
+        let session: any ReduxKeyboardSession
+        let text: String?
+    }
+
+    private struct Operation {
+        let generation: UInt64
+        let task: Task<Outcome, Error>
+    }
+
+    private let modelDirectory: URL
+    private let makeSession: @Sendable (URL) async throws -> any ReduxKeyboardSession
+    private var session: (any ReduxKeyboardSession)?
+    private var activeOperation: Operation?
+    private var unloading: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    public init(modelDirectory: URL) {
+        self.modelDirectory = modelDirectory
+        makeSession = { directory in try FluidReduxKeyboardSession(directory: directory) }
+        // FluidAudio's debug traces may contain decoded text.
+        AppLogger.minimumLevel = .fault
+        AppLogger.mirrorsToConsole = false
+    }
+
+    /// Injectable only inside the module's tests; no model assets are needed.
+    init(
+        modelDirectory: URL,
+        makeSession: @escaping @Sendable (URL) async throws -> any ReduxKeyboardSession
+    ) {
+        self.modelDirectory = modelDirectory
+        self.makeSession = makeSession
+    }
+
+    public func prepare() async throws {
+        try Task.checkCancellation()
+        guard unloading == nil, activeOperation == nil else { throw Failure.busy }
+        guard session == nil else { return }
+        _ = try await perform(samples: nil, language: nil)
+    }
+
+    public func transcribe(samples: [Float], language: String? = nil) async throws -> String {
+        try Task.checkCancellation()
+        guard !samples.isEmpty else { throw Failure.emptyAudio }
+        guard samples.count <= Self.maximumSampleCount else { throw Failure.recordingTooLong }
+        guard samples.allSatisfy(\.isFinite) else { throw Failure.invalidAudio }
+        guard language == nil || language == "en" || language == "sv" else {
+            throw Failure.unsupportedLanguage
+        }
+        return try await perform(samples: samples, language: language) ?? ""
+    }
+
+    /// Cancels work and waits for the current Core ML operation to release its
+    /// references. Cancellation cannot interrupt a synchronous Core ML load.
+    public func unload() async {
+        if let unloading {
+            await unloading.value
+            return
+        }
+        generation &+= 1
+        let operation = activeOperation
+        let idleSession = session
+        activeOperation = nil
+        session = nil
+        operation?.task.cancel()
+        let task = Task {
+            if let operation, let outcome = try? await operation.task.value {
+                await outcome.session.unload()
+            }
+            await idleSession?.unload()
+        }
+        unloading = task
+        await task.value
+        unloading = nil
+    }
+
+    private func perform(samples: [Float]?, language: String?) async throws -> String? {
+        guard unloading == nil, activeOperation == nil else { throw Failure.busy }
+        generation &+= 1
+        let operationGeneration = generation
+        let cachedSession = session
+        session = nil
+        let directory = modelDirectory
+        let factory = makeSession
+        // Core ML loading is synchronous. Keep it off the keyboard's main actor.
+        let task = Task.detached(priority: .userInitiated) {
+            var worker = cachedSession
+            do {
+                try Task.checkCancellation()
+                if worker == nil { worker = try await factory(directory) }
+                try Task.checkCancellation()
+                guard let worker else { throw Failure.modelUnavailable }
+                let text: String?
+                if let samples {
+                    do {
+                        text = try await worker.transcribe(samples: samples, language: language)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Never expose dependency errors that can contain audio,
+                        // transcript text, or identifying model-directory paths.
+                        throw Failure.transcriptionFailed
+                    }
+                } else {
+                    text = nil
+                }
+                try Task.checkCancellation()
+                return Outcome(session: worker, text: text)
+            } catch {
+                await worker?.unload()
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                throw (error as? Failure) ?? Failure.modelUnavailable
+            }
+        }
+        activeOperation = Operation(generation: operationGeneration, task: task)
+        do {
+            let outcome = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard generation == operationGeneration, !Task.isCancelled else {
+                await outcome.session.unload()
+                throw CancellationError()
+            }
+            session = outcome.session
+            activeOperation = nil
+            return outcome.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            if activeOperation?.generation == operationGeneration { activeOperation = nil }
+            throw error
+        }
+    }
+}
+
+protocol ReduxKeyboardSession: Sendable {
+    func transcribe(samples: [Float], language: String?) async throws -> String
+    func unload() async
+}
+
+private actor FluidReduxKeyboardSession: ReduxKeyboardSession {
+    private var manager: AsrManager?
+
+    init(directory: URL) throws {
+        let configuration = MLModelConfiguration()
+        #if targetEnvironment(simulator)
+        configuration.computeUnits = .cpuOnly
+        #else
+        configuration.computeUnits = .cpuAndNeuralEngine
+        #endif
+        // Explicit CPU encoder reproduces the measured iPhone 16 Pro Redux
+        // path and avoids the much longer first ANE compile for ternary weights.
+        // loadLocal fails locally; it never calls FluidAudio's model downloader.
+        let models = try AsrModels.loadLocal(
+            from: directory,
+            version: .redux,
+            configuration: configuration,
+            encoderComputeUnits: .cpuOnly
+        )
+        manager = AsrManager(models: models)
+    }
+
+    func transcribe(samples: [Float], language: String?) async throws -> String {
+        guard let manager else { throw ReduxKeyboardTranscriber.Failure.modelUnavailable }
+        try Task.checkCancellation()
+        // Very short taps are padded to one second. Never exceed the single-pass
+        // 15-second model window, which would start FluidAudio's chunk workers.
+        var audio = samples
+        if audio.count < ReduxKeyboardTranscriber.sampleRate {
+            audio += [Float](repeating: 0, count: ReduxKeyboardTranscriber.sampleRate - audio.count)
+        }
+        var decoder = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        let result = try await manager.transcribe(
+            audio,
+            decoderState: &decoder,
+            language: language.flatMap(Language.init(rawValue:))
+        )
+        try Task.checkCancellation()
+        return result.text
+    }
+
+    func unload() async {
+        let previous = manager
+        manager = nil
+        await previous?.cleanup()
+    }
+}

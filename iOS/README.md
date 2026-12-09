@@ -1,0 +1,109 @@
+# FreeFlow iPhone keyboard prototype
+
+An iOS 18+ containing app and custom keyboard that run **Parakeet Redux locally inside the keyboard extension**. The containing app provisions the model and requests microphone permission; it is not an inference service. Recording uses bundled WebKit `getUserMedia` capture, native FluidAudio transcribes, and `textDocumentProxy` inserts the result. The keyboard has no model downloader, Apple Speech fallback, LLM cleanup, telemetry, transcript history, or clipboard dependency.
+
+This PR is stacked on `local-parakeet` (PR #1 in `patriklaurell/freeflow`). The macOS Make build, existing Parakeet v3 adapter and optional Mac cleanup stay intact. All iOS app/UI sources live outside the Mac `Sources/` tree.
+
+## Prototype boundaries
+
+- **14 seconds maximum per recording.** The timer/sample cap stops automatically. This keeps each request inside Redux's single-pass window; longer recordings are future work.
+- **Final preview and explicit Insert.** Document/selection changes invalidate pending results. Cancellation, disappearance and stale callbacks never insert text later.
+- **English and Swedish**, detected by the multilingual model. No claim of measured language accuracy until device evaluation is recorded below.
+- A basic Swedish/English character layout, numbers, shift, space, delete, return and next-keyboard button work without Full Access.
+- Secure/phone-pad fields and apps that reject custom keyboards use Apple's keyboard.
+- Captured audio and transcripts stay in memory and are discarded after insertion, cancellation or dismissal. The temporary model downloads contain only public model files.
+
+## Build and signing
+
+Use Xcode with Swift 6.2 or newer and an iOS SDK. This checkout was developed with Xcode 27. Select it per command rather than changing the Mac's global developer directory:
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+python3 iOS/Scripts/generate_project.py --check
+xcodebuild -project iOS/FreeFlowIOS.xcodeproj -scheme FreeFlowIOS \
+  -destination 'generic/platform=iOS' -onlyUsePackageVersionsFromResolvedFile \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+The checked-in project opens directly in Xcode; no project-generation tool is required. The small standard-library Python generator is only needed when adding/removing source or resource files. It also copies the root `Package.resolved`, keeping dependency pins consistent. The keyboard links `LocalASR` and FluidAudio; unused root package dependencies may resolve, but MLX/cleanup are not linked into it.
+
+For a physical device:
+
+1. Open `iOS/FreeFlowIOS.xcodeproj` and select the `FreeFlowIOS` scheme.
+2. Select the same development team for the app and keyboard targets. Enable Developer Mode on the iPhone and connect/trust it.
+3. Both targets require the same App Group. Defaults in `Configuration.xcconfig` are app `com.patriklaurell.freeflow.ios`, keyboard `.keyboard`, and group `group.com.patriklaurell.freeflow.ios`. If needed, set `FREEFLOW_BUNDLE_PREFIX` to a prefix your team owns; the group is derived from it. Ensure the App Group is registered for both identifiers.
+4. Keep team-specific overrides in ignored `iOS/Signing.xcconfig`, or select signing settings locally. Do not commit certificates, provisioning profiles, account details or private signing material.
+5. Run the app on the iPhone. Permission prompts occur only when the user taps **Allow microphone** or **Record**.
+
+The team and physical-device validation are intentionally not invented by the project. A simulator build does not prove keyboard capture, ANE execution, extension memory limits or device signing.
+
+## Setup and offline use
+
+1. In FreeFlow, tap **Download model** while online and keep the app open. The download is **220,462,264 bytes** plus device-specific Core ML caches. Installation is explicit, cancellable and hash verified.
+2. Tap **Allow microphone**.
+3. In iOS Settings → General → Keyboard → Keyboards, add **FreeFlow** and enable **Allow Full Access**. Full Access and microphone authorization are separate permissions. Full Access permits shared storage and the WebKit capture path; our keyboard does not send audio to a server.
+4. Use the app's synthetic test field to select FreeFlow with the globe key. Wait for preparation, then Record → Stop → Insert.
+5. Force-quit the containing app. Turn off Wi-Fi and cellular data (airplane mode alone may leave Wi-Fi enabled). Open Notes, choose FreeFlow and repeat. Do not relaunch the containing app during the test.
+
+Model preparation can take longer on the first load, after an update, or after iOS discards caches. It happens inside the keyboard. The UI shows preparation and does not silently use another recognizer. Insufficient memory or invalid/missing model assets produce a local error; typing remains available.
+
+## Model and capture implementation
+
+- Runtime: FluidAudio `16780f04d2ece24f67d0fc00efccd0296491c1a8`, already pinned by the Mac PR.
+- Model: `FluidInference/parakeet-redux-coreml`, revision `8c5ef97a29cd120dc76b354b3f22b7fec3b486f9`; bundled manifest pins every file's size and SHA-256.
+- Compute: Redux encoder **CPU only**, remaining models **CPU + Neural Engine**; simulator uses CPU only. `AsrModels.loadLocal` never downloads missing assets. Each request has fresh decoder state.
+- Store: immutable revision directory in the App Group. Download to staging, validate, then rename into place. The keyboard revalidates hashes before loading; a ready marker alone never authorizes inference. Existing loaded revisions are not overwritten. This prototype requires reinstalling to repair a corrupt published revision, avoiding deletion underneath a live reader.
+- Capture: attached nonpersistent `WKWebView`, bundled HTML and no remote subresources; strict main-frame/origin permission checks, 16 kHz mono PCM, stateful FIR resampling, session/sequence validation, final-packet acknowledgment, startup/stop deadlines and heartbeat watchdog.
+- Teardown: stop media tracks and WebKit capture, cancel inference, wait for model release before another preparation. Swift cancellation cannot instantly interrupt a synchronous Core ML operation; late completions are discarded.
+- Resource checks: the initial 64 MiB load / 32 MiB inference headroom reserves are provisional admission checks, **not measured iOS limits or proof that the model fits**. Record the actual phone's memory behavior before adjusting them.
+
+WebKit capture follows a publicly implemented technique. Apple's custom-keyboard documentation does not guarantee microphone access through this path. Physical-device behavior and distribution acceptance must be tested; no App Store approval is claimed.
+
+## Automated checks
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+make check SWIFT_FLAGS=-disable-sandbox
+git diff --check
+python3 iOS/Scripts/generate_project.py --check
+node --test iOS/Tests/CaptureRuntimeTests.cjs
+xcodebuild -project iOS/FreeFlowIOS.xcodeproj -scheme FreeFlowIOS \
+  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
+  -onlyUsePackageVersionsFromResolvedFile test
+```
+
+Use an installed simulator name from `xcrun simctl list devices available`. The XCTest target exercises local-model integrity/publication/cancellation, ASR ownership with fake sessions, ordered PCM packets, a real WebKit page initialization **without requesting the microphone**, and stale/duplicate insertion protection. JavaScript tests exercise resampling, final audio delivery, cancelled startup, watchdog and pagehide. All fixtures are synthetic; tests do not call transcription services or request recording permission.
+
+## Required device acceptance
+
+### Automated validation — 2026-12-09
+
+- `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
+- Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
+- iOS Simulator Debug build and physical-device arm64 Release build passed. The latter is unsigned until a development team is selected.
+- All **31 XCTest cases** passed on the iOS 27 simulator, including the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
+- Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
+- No physical iPhone capture, Redux inference, disconnected-network dictation, language accuracy or App Store acceptance has been established by these checks. The connected iPhone still requires Developer Mode and a signing team before installation.
+
+Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
+
+| Check | Required result | Status |
+|---|---|---|
+| iPhone 16 Pro signed install | App + extension share the correct App Group | Pending device/team |
+| Cold, offline, containing app force-quit | Record → Redux → Insert in Notes | Pending |
+| Warm English and Swedish | Complete text; record WER and stop-to-insert timing separately | Pending |
+| 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |
+| At least 50 repeated recordings | No progressive footprint growth or extension termination | Pending |
+| Cancel during preparation/recording/inference | Microphone clears, result discarded, subsequent recording works | Pending |
+| Field/selection change, keyboard dismissal/switch | No delayed insertion into a different target | Pending |
+| Wi-Fi and cellular disabled; missing/corrupt assets | No inference fetch; useful local error | Pending |
+| Full Access off; microphone denied | Typing/globe work; clear setup guidance | Pending |
+| Notes, Messages, Safari, WhatsApp | Normal supported text fields receive text exactly once | Pending |
+| AirPods, phone interruption, screen lock, WebContent termination | Recording stops; next attempt can recover | Pending |
+
+Record OS version, app commit, model revision, first preparation time, cold and warm stop-to-result latency, insertion latency, peak extension footprint and thermal behavior. Start with the synthetic English/Swedish sentences in setup, then evaluate representative speaking styles and noise separately. Two sentences are a smoke test, not a language-quality benchmark.
+
+## Attribution
+
+Capture architecture: [stephancill/ios-keyboard-dictation](https://github.com/stephancill/ios-keyboard-dictation), MIT, pinned reference `03b68c72ad400ce11a875fcb602aef24a5027ee3`. Attribution and license are bundled under `ThirdPartyNotices` along with the inference runtime notices. Redux is CC BY 4.0; model attribution and source links are available in setup and in the pinned manifest. Runtime policy is inspired by public [Muesli implementation evidence](https://github.com/Muesli-HQ/muesli-ios/pull/55); no Apple Speech or containing-app inference fallback is included.
