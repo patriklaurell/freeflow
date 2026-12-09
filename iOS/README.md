@@ -86,7 +86,7 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 - `make check SWIFT_FLAGS=-disable-sandbox` passed, including the existing Mac tests.
 - Original arm64 Mac app built and signed ad hoc. The full FreeFlow Local app and both smoke runners rebuilt with the already-installed Metal toolchain/compatibility-engine workaround documented in `LOCAL-DICTATION.md`; the local app passed strict signature verification.
 - iOS Simulator Debug and physical-device arm64 Release builds passed. The Release app and keyboard were signed with the local development team, passed strict signature verification and installed on an iPhone 16 Pro. Both signed bundles' App Group, application ID and team entitlements match their provisioning profiles.
-- All **75 XCTest cases** passed on the iOS 27 simulator (66 in the full suite, followed by nine new setup-state tests), including model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
+- All **77 XCTest cases** passed on the iOS 27 simulator, including multi-chunk integrity checking and cancellation, model selection/isolation, incomplete-download recovery, persistent failure presentation, v3 loader selection, keyboard input/layout, memory recovery and the real bundled-WebKit origin/resource test. All **8 JavaScript capture tests** passed.
 - The updated shared `LocalASR` target built for macOS. Synthetic keyboard renderings were inspected in light/dark mode, including result presentation; layout checks cover widths of 320, 393 and 430 points.
 - Generated-project consistency, property lists, dependency-pin consistency and `git diff --check` passed.
 - Setup screen launched in Simulator and was visually inspected. Unsigned builds cannot establish the App Group entitlement; the setup view correctly reports unavailable shared storage in that configuration.
@@ -94,11 +94,11 @@ Use an installed simulator name from `xcrun simctl list devices available`. The 
 
 ### Manual device feedback — 2026-12-09
 
-- The user trusted the installed developer app, provisioned Redux and confirmed successful English dictation and insertion in the setup app's synthetic test field on the iPhone 16 Pro.
-- The user also confirmed English dictation works in Notes with the containing app force-quit and both Wi-Fi and cellular data disabled.
-- Swedish returns incorrect words under the same offline conditions. Swedish acceptance is **failing**, despite the model's documented language support; no language-quality claim is established by the English smoke test.
-- After insertion, the keyboard displayed the memory-warning recovery message. This confirms that the memory-warning path needs testing after successful results as well as during recording; it does not establish measured memory headroom or repeated-session stability.
-- Repeated-session stability, a Swedish diagnosis and fix, latency and peak memory measurements remain pending.
+- The user clarified that **all earlier successful phone dictation used Apple's system microphone button**, including the reported offline English result. Those results do not validate FreeFlow capture, Parakeet inference, insertion, or either language's accuracy. The earlier Swedish wrong-word report also concerned Apple dictation.
+- FreeFlow's own Prepare button initially repeated a low-memory preparation error. This message comes from `didReceiveMemoryWarning`, not the separate 64 MiB admission check. The file-verification memory fix below resolved the reported blocker.
+- The user reports that v3 is already downloaded. Bundling has been deferred; updates preserve the installed model files.
+- After installing the memory fix, the user confirmed successful dictation and insertion through FreeFlow's own top-toolbar controls. The user then confirmed **Parakeet v3 works offline in Swedish in Notes with FreeFlow Setup force-quit and Wi-Fi/cellular disabled**. This is the first successful FreeFlow device acceptance, distinct from the earlier Apple Dictation reports. It is user-reported, not an instrumented benchmark.
+- English through FreeFlow still needs a recorded check. Repeated-session stability, latency, word-error measurements and peak extension footprint remain pending. Use FreeFlow's top-toolbar flow, with iOS Enable Dictation disabled to exclude the system microphone route.
 
 ### Swedish recognition investigation — 2026-12-09
 
@@ -109,22 +109,29 @@ The exact keyboard Redux adapter was exercised on the Mac with its pinned, SHA-2
 - Both recognized the other four Swedish sentences correctly apart from the spelling variant `i morgon` → `imorgon`. The longest sentence was about 8.7 seconds.
 - Passing `sv` produced identical text to automatic recognition in every comparison. The runtime's hint filters writing scripts; it does not force Swedish rather than English. The keyboard is not configured to force English.
 
-This reproduces additional Redux word errors but does not explain every reported phone error or establish that v3 will fit the keyboard's memory budget. V3 is now selectable for the user-requested physical-device comparison. Swedish acceptance remains open; no automatic transcript replacement is applied.
+These synthetic Mac comparisons reproduce additional Redux word errors. The earlier phone feedback was subsequently identified as Apple dictation. After the preparation memory fix, the user separately confirmed v3 Swedish dictation through FreeFlow offline with Setup closed. That smoke test does not establish general language accuracy or a measured memory budget; no automatic transcript replacement is applied.
 
 ### V3 download recovery — 2026-12-09
 
 The user reported that **Download and use Parakeet v3** briefly showed downloading and returned to the original screen, with Wi-Fi enabled or disabled. A production-code probe downloaded all 21 pinned v3 files (483,105,645 bytes) and verified every size and SHA-256 on the Mac. A separate synthetic probe reproduced an immediate failure with zero network requests when an incomplete final revision folder already existed. This is a matching failure mode, not a confirmed inspection of the phone's model folder.
 
-Explicit downloads now recover markerless incomplete folders only after a replacement is verified. Cancellation and download failures preserve the original folder and previous model selection. Setup failures remain visible separately from progress, and unexpected network cancellation is no longer presented as a user pressing Cancel. Physical-device provisioning and v3 offline transcription still need confirmation after installing this fix.
+Explicit downloads now recover markerless incomplete folders only after a replacement is verified. Cancellation and download failures preserve the original folder and previous model selection. Setup failures remain visible separately from progress, and unexpected network cancellation is no longer presented as a user pressing Cancel. The user reports v3 is downloaded; no bundling or model replacement was needed for the preparation memory fix.
+
+### Preparation memory fix — 2026-12-09
+
+The hash verifier read files in 1 MiB chunks, but Foundation's autoreleased backing buffers accumulated across the detached task. A production-code Mac probe verified all 483,105,645 pinned v3 bytes without loading Core ML: physical footprint rose from 2.25 MiB to a sampled peak of 466.22 MiB. Enclosing each read and SHA-256 update in an autorelease pool reduced the patched production peak to 5.64 MiB (2.27 MiB baseline), with the same full-file integrity checks. Measurements used `task_info(TASK_VM_INFO).phys_footprint` sampled every 2 ms; they are host measurements, not iPhone inference limits.
+
+The fix preserves per-load hashing and cancellation. Regression tests verify a multi-chunk file, reject same-length corruption in a later chunk, and check cancellation. Keyboard status and memory errors now distinguish **checking model files** from **loading the selected model**. Memory warnings still cancel active work; the guard and model compute policy were not relaxed. The signed update installed and launched successfully; the user then confirmed the FreeFlow flow and v3 Swedish offline acceptance described above.
 
 Run an installed Release build without the debugger as well as an instrumented development build. Keep user audio, transcripts, clipboard contents and identifying diagnostics out of commits and PR comments.
 
 | Check | Required result | Status |
 |---|---|---|
 | iPhone 16 Pro signed install | App + extension share the correct App Group | Passed; user confirmed launch and model provisioning |
-| Setup-field English smoke test | Record → Redux → Insert | User confirmed; memory-recovery message appeared afterward |
-| Offline English, containing app force-quit | Record → Redux → Insert in Notes with Wi-Fi and cellular off | User confirmed; cold/warm timings not measured |
-| English and Swedish quality | Complete text; record WER and stop-to-insert timing separately | English smoke passed; Swedish wrong-word output reported; measurements pending |
+| FreeFlow dictation and insertion | FreeFlow Dictate → Parakeet preview → Insert | User confirmed after preparation memory fix |
+| Offline English, containing app force-quit | FreeFlow Dictate → Parakeet preview → Insert in Notes with Wi-Fi and cellular off | Unverified; previous report used Apple Dictation |
+| Offline Swedish, containing app force-quit | v3 in Notes with Wi-Fi and cellular off, FreeFlow's own controls | User confirmed after preparation memory fix |
+| English and Swedish quality | Complete text; record WER and stop-to-insert timing separately | v3 Swedish smoke user-confirmed; quantitative quality and English FreeFlow check pending |
 | 5 / 10 / 14-second speech and silence | Bounded memory, full final word, no silent fallback | Pending |
 | At least 50 repeated recordings | No progressive footprint growth or extension termination | Pending |
 | Cancel during preparation/recording/inference | Microphone clears, result discarded, subsequent recording works | Pending |

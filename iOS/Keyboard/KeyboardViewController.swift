@@ -17,6 +17,8 @@ final class KeyboardViewController: UIInputViewController {
     private var visible = false
     private var inserting = false
     private var prepared = false
+    private enum PreparationStep { case verifyingFiles, loadingModel }
+    private var preparationStep: PreparationStep = .verifyingFiles
 
     private let surface = KeyboardSurfaceView()
     private var inputState = KeyboardInputState()
@@ -94,8 +96,16 @@ final class KeyboardViewController: UIInputViewController {
             phase: phase, hasModel: engine != nil || prepared, releasePending: modelRelease != nil
         )
         guard action != .unchanged else { return }
+        let message: String?
+        if phase == .preparing {
+            message = preparationStep == .verifyingFiles
+                ? "Memory low while checking model files. Tap Prepare to retry."
+                : "Memory low while loading \(selectedModel.displayName). Tap Prepare to retry."
+        } else {
+            message = action.message
+        }
         endSession(unload: true, preservingResult: action.preservesResult)
-        update(action.message ?? surface.currentStatus ?? "Tap Prepare to dictate.")
+        update(message ?? surface.currentStatus ?? "Tap Prepare to dictate.")
     }
 
     override func textWillChange(_ textInput: UITextInput?) {
@@ -130,6 +140,7 @@ final class KeyboardViewController: UIInputViewController {
         let ticket = UUID()
         generation = ticket
         phase = .preparing
+        preparationStep = .verifyingFiles
         update("Preparing dictation…")
         operation = Task { [weak self] in
             guard let self else { return }
@@ -137,7 +148,7 @@ final class KeyboardViewController: UIInputViewController {
                 try self.requireMemory(megabytes: 64)
                 let selected = try ReduxModelStore.selectedModel()
                 self.selectedModel = selected
-                self.update("Preparing \(selected.displayName)…")
+                self.update("Checking \(selected.displayName) files…")
                 let store = try ReduxModelStore.current(model: selected)
                 let directory = try await store.verifyLocalModel()
                 try Task.checkCancellation()
@@ -153,6 +164,8 @@ final class KeyboardViewController: UIInputViewController {
                 )
                 self.engine = transcriber
                 self.engineModel = selected
+                self.preparationStep = .loadingModel
+                self.update("Loading \(selected.displayName)…")
                 try await transcriber.prepare()
                 try Task.checkCancellation()
                 guard self.visible, self.generation == ticket else { return }

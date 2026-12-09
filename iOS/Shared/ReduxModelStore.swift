@@ -271,11 +271,19 @@ struct ReduxModelStore: Sendable {
         defer { try? handle.close() }
         var digest = SHA256()
         var total: Int64 = 0
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
-            try Task.checkCancellation()
-            total += Int64(data.count)
-            guard total <= file.size else { throw ReduxModelError.integrityFailure }
-            digest.update(data: data)
+        while true {
+            // FileHandle can return autoreleased backing storage. A detached
+            // task need not drain it between reads, so bound its lifetime to
+            // this chunk rather than retaining an entire model while hashing.
+            let count = try autoreleasepool { () throws -> Int in
+                try Task.checkCancellation()
+                guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { return 0 }
+                total += Int64(data.count)
+                guard total <= file.size else { throw ReduxModelError.integrityFailure }
+                digest.update(data: data)
+                return data.count
+            }
+            if count == 0 { break }
         }
         let actual = digest.finalize().map { String(format: "%02x", $0) }.joined()
         guard total == file.size, actual == file.sha256 else { throw ReduxModelError.integrityFailure }

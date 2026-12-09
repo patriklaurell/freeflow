@@ -37,6 +37,34 @@ final class ModelStoreTests: XCTestCase {
         }
     }
 
+    func testMultiChunkHashVerifiesEntireFileAndRejectsLaterSameLengthCorruption() async throws {
+        var bytes = Data(repeating: 0x51, count: 3 * 1_048_576 + 37)
+        let store = try fixture(bytes: bytes)
+        let verified = try await store.verifyLocalModel()
+        XCTAssertEqual(verified, store.revisionDirectory)
+        // Change a byte after two complete read chunks without changing size
+        // or the ready marker. Every load must still hash all model bytes.
+        bytes[2 * 1_048_576 + 17] ^= 0xff
+        try bytes.write(to: store.revisionDirectory.appendingPathComponent(store.manifest.files[0].path))
+        do {
+            _ = try await store.verifyLocalModel()
+            XCTFail("Corruption beyond the first chunk must be rejected")
+        } catch ReduxModelError.integrityFailure {}
+    }
+
+    func testHashChunkHonorsTaskCancellation() async throws {
+        let store = try fixture(bytes: Data(repeating: 0x37, count: 2 * 1_048_576 + 19))
+        let operation = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let file = store.manifest.files[0]
+            try store.verify(file, at: store.revisionDirectory.appendingPathComponent(file.path))
+        }
+        do {
+            try await operation.value
+            XCTFail("Chunk verification must preserve cancellation")
+        } catch is CancellationError {}
+    }
+
     func testMissingFileIsRejected() throws {
         let store = try fixture()
         try FileManager.default.removeItem(at: store.revisionDirectory.appendingPathComponent("Encoder.mlmodelc/weights/weight.bin"))
@@ -216,8 +244,8 @@ final class ModelStoreTests: XCTestCase {
         }
     }
 
-    private func fixture(publish: Bool = true, model: KeyboardSpeechModel = .redux) throws -> ReduxModelStore {
-        let bytes = Data("initial-fixture".utf8)
+    private func fixture(publish: Bool = true, model: KeyboardSpeechModel = .redux,
+                         bytes: Data = Data("initial-fixture".utf8)) throws -> ReduxModelStore {
         let file = ReduxModelManifest.File(path: "Encoder.mlmodelc/weights/weight.bin", size: Int64(bytes.count),
                                           sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
         let store = try ReduxModelStore(root: root, manifest: manifest(files: [file], model: model))
