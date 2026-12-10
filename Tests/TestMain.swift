@@ -6,6 +6,7 @@ struct FreeFlowTests {
         LearnedVocabularyTests.run()
         await LocalModelInstallerTests.run()
         CleanupPolicyTests.run()
+        CleanupDiagnosticTests.run()
         WordErrorRateTests.run()
         await AppContextServiceTests.run()
         await ContextCaptureTests.run()

@@ -73,7 +73,17 @@ Qwen3.5-4B-4bit/
 
 If Metal is unavailable to the current process, cleanup reports an error and the app keeps the raw transcript.
 
-Cleanup defaults off. Enable **Clean up dictation on this Mac** after verifying Qwen. Exact-wording shortcuts and macros bypass it. Cleanup receives only the transcript and vocabulary, with fresh conversation state per request. JSON encoding separates transcript data from system instructions. Output checks reject malformed responses, large rewrites, and detected number or negation changes. These checks cannot prove semantic equivalence: assess meaning, language, and style on a representative corpus. Any cleanup error returns raw transcription, with a fallback status in history.
+Cleanup defaults off. Enable **Clean up dictation on this Mac** after verifying Qwen. Exact-wording shortcuts and macros bypass it. Cleanup receives only the transcript and vocabulary, with fresh conversation state per request. JSON encoding separates transcript data from system instructions. Output checks reject malformed responses, large rewrites, and detected number or negation changes. These checks cannot prove semantic equivalence: assess meaning, language, and style on a representative corpus. Any cleanup error returns raw transcription, with a specific content-free failure reason in history. Clear hesitation deletions (for example, repeated `um` or `öh`) do not consume the ordinary word-edit budget; quoted or explicitly mentioned hesitation words remain protected. Meaningful words such as Swedish `er`, `alltså`, and English `like` are not automatically classified as removable hesitations. The prompt requests exact numeric formatting and rejects newly added quotation marks around an entire transcript.
+
+### Cleanup failure diagnostics (Mac)
+
+Cleanup emits local unified-log events under subsystem `com.zachlatta.freeflow.local`, category `LocalCleanup`. Each attempt has a random correlation ID, a fixed model identifier, outcome, and elapsed milliseconds (including initial model verification/loading). Failures include fixed stage and reason codes, such as `model_verification/model_integrity_mismatch`, `model_loading/gpu_unavailable`, `generation/generation_failed`, or `output_validation/invalid_json`, `numbers_changed`, and `excessive_edits`. Cancellation is recorded separately and retains cancellation behavior.
+
+```sh
+log show --last 15m --style compact --predicate 'subsystem == "com.zachlatta.freeflow.local" AND category == "LocalCleanup"'
+```
+
+These diagnostics never include transcripts, model responses, prompts, vocabulary, application context, file paths, or underlying error descriptions. They are local OS logs with system-managed retention, not telemetry or an additional transcript log. Existing dictation-history storage is unchanged. Verification hashes all model bytes with bounded per-block temporary memory; verified models are reused until the app restarts.
 
 ## Vocabulary learning
 
@@ -150,3 +160,13 @@ Measure recording-stop to confirmed insertion (separately from the smoke runner'
 - `make check` and `git diff --check` pass. The rebuilt Parakeet runner loads the model in 6.092 seconds with 2,982,379,520 peak resident bytes. This measures model loading only.
 - This agent sandbox exposes no Metal device. The cleanup runner now exits with a clear error instead of reaching MLX's fatal device initialization, and the app can use its raw-transcript fallback. Weight loading and generation must still be tested in a normal desktop session.
 - Synthetic speech generation, English/Swedish WER, disconnected-network inference, TextEdit insertion, and Accessibility vocabulary learning remain pending. No microphone or Accessibility permission prompts were triggered. Developer ID signing/notarization and release remain pending.
+
+
+## Cleanup validation — 2026-12-10
+
+- Fixed a reproducible rejection when removing four clear hesitations from an eight-word sentence. Regression tests cover English/Swedish fillers, unrelated edits, literal/quoted mentions and lists, possessive apostrophes, added outer quotes, exact numbers/negation, typed error codes, cancellation, and bounded multi-block model verification.
+- `make check`, `git diff --check`, the complete local app and both smoke builds, and strict bundle signature verification pass.
+- A helper compiled with the production Mac cleanup service and installer passed eight synthetic English/Swedish fixtures with the provisioned 4B model: repeated fillers, numbers/negation, unchanged clean text, Swedish technical names, and literal instructions treated as data. Outputs were inspected; this small set is not a general accuracy benchmark.
+- Fresh model integrity verification took 1.43 seconds; the first cleanup afterward took 1.40 seconds. Seven warm cleanup calls took 0.59–1.22 seconds (median 1.015 seconds) on this M4 Pro. These exclude ASR and insertion and do not measure microphone-to-insertion latency.
+- Missing-model, pre-cancelled, and empty-input probes produced the expected typed failures/cancellation. Synthetic helper unified logs were checked for paired start/outcome events and only the documented diagnostic fields; both preservation rejections and input failures exposed their fixed stage/reason codes.
+- The rebuilt ad-hoc signed app was installed and launched with cleanup enabled. Globe hold-to-dictate and Right Option Paste Again settings were preserved. A fresh microphone-to-insertion check with this build remains pending; the synthetic checks did not physically disable networking. No new network behavior was introduced.

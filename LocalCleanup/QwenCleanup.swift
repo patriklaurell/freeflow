@@ -12,40 +12,58 @@ public actor QwenCleanup {
     public init(directory: URL) { self.directory = directory }
 
     public func validateTokenizer() async throws {
-        let tokenizer = try await LocalTokenizerLoader().load(from: directory)
-        for text in ["The blue bicycle is outside.", "Den blå cykeln står utanför."] {
-            let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
-            guard !tokens.isEmpty, tokenizer.decode(tokenIds: tokens, skipSpecialTokens: true) == text else {
-                throw CleanupPolicy.Rejected()
+        try Task.checkCancellation()
+        do {
+            let tokenizer = try await LocalTokenizerLoader().load(from: directory)
+            try Task.checkCancellation()
+            for text in ["The blue bicycle is outside.", "Den blå cykeln står utanför."] {
+                let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
+                guard !tokens.isEmpty, tokenizer.decode(tokenIds: tokens, skipSpecialTokens: true) == text else {
+                    throw CleanupFailure(stage: .modelLoading, reason: .modelLoadFailed)
+                }
             }
+            let prompt = try tokenizer.applyChatTemplate(messages: [["role": "user", "content": "Hello"]],
+                tools: nil, additionalContext: ["enable_thinking": false])
+            guard !prompt.isEmpty else {
+                throw CleanupFailure(stage: .modelLoading, reason: .modelLoadFailed)
+            }
+            try Task.checkCancellation()
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            throw CleanupFailure(stage: .modelLoading, reason: .modelLoadFailed)
         }
-        let prompt = try tokenizer.applyChatTemplate(messages: [["role": "user", "content": "Hello"]],
-            tools: nil, additionalContext: ["enable_thinking": false])
-        guard !prompt.isEmpty else { throw CleanupPolicy.Rejected() }
     }
 
     public func clean(_ transcript: String, vocabulary: [String]) async throws -> String {
-        guard !busy else { throw CleanupPolicy.Rejected() }
+        try Task.checkCancellation()
+        guard !busy else { throw CleanupFailure(stage: .generation, reason: .engineBusy) }
         busy = true
         defer { busy = false }
-        try Task.checkCancellation()
         let prompt = try CleanupPolicy.request(transcript: transcript, vocabulary: vocabulary)
-        guard MTLCreateSystemDefaultDevice() != nil else { throw GPUUnavailable() }
-        let model = try await loadedModel()
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw CleanupFailure(stage: .modelLoading, reason: .gpuUnavailable)
+        }
+        let model: ModelContainer
+        do {
+            model = try await loadedModel()
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            throw CleanupFailure(stage: .modelLoading, reason: .modelLoadFailed)
+        }
         try Task.checkCancellation()
         // Model weights are shared; every request gets fresh conversation and KV state.
         let session = ChatSession(model, instructions: CleanupPolicy.instructions,
             generateParameters: .init(maxTokens: 1024, temperature: 0),
             additionalContext: ["enable_thinking": false])
-        let response = try await session.respond(to: prompt)
+        let response: String
+        do {
+            response = try await session.respond(to: prompt)
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            throw CleanupFailure(stage: .generation, reason: .generationFailed)
+        }
         try Task.checkCancellation()
         return try CleanupPolicy.validated(response, original: transcript)
-    }
-
-    public struct GPUUnavailable: LocalizedError {
-        public var errorDescription: String? {
-            "Local cleanup needs access to the Mac’s Metal GPU. Run the app in a normal desktop session."
-        }
     }
 
     private func loadedModel() async throws -> ModelContainer {

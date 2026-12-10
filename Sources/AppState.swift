@@ -7,6 +7,9 @@ import ApplicationServices
 import ScreenCaptureKit
 import Carbon
 import os.log
+#if FREEFLOW_LOCAL
+import LocalCleanup
+#endif
 private let recordingLog = OSLog(subsystem: "com.zachlatta.freeflow", category: "Recording")
 
 struct VoiceMacro: Codable, Identifiable, Equatable {
@@ -2685,7 +2688,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         case skippedEmptyRawTranscript
         case localTranscription
         case localCleanupSucceeded
-        case localCleanupFailedFallback
+        case localCleanupFailedFallback(reason: String)
         case voiceMacro(command: String)
         case postProcessingSucceeded
         case postProcessingFailedFallback
@@ -2703,8 +2706,8 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 return "Transcribed on device"
             case .localCleanupSucceeded:
                 return "Transcribed and cleaned up on device"
-            case .localCleanupFailedFallback:
-                return "Local cleanup unavailable or rejected; using raw transcript"
+            case .localCleanupFailedFallback(let reason):
+                return "Local cleanup failed: \(reason); using raw transcript"
             case .voiceMacro(let command):
                 return "Voice macro used: \(command)"
             case .postProcessingSucceeded:
@@ -2761,7 +2764,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     let cleaned = try await cleanup.clean(trimmedRawTranscript, vocabulary: learned + manual)
                     return (cleaned, .localCleanupSucceeded, "")
                 } catch {
-                    return (trimmedRawTranscript, .localCleanupFailedFallback, "")
+                    let failure = error as? CleanupFailure
+                    let reason = error is CancellationError || Task.isCancelled
+                        ? "Cleanup was cancelled"
+                        : failure?.userFacingReason ?? "The cleanup model could not generate a response"
+                    return (trimmedRawTranscript, .localCleanupFailedFallback(reason: reason), "")
                 }
             }
             #endif

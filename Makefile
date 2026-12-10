@@ -15,6 +15,7 @@ TEST_RUNNER = $(BUILD_DIR)/FreeFlowTests
 TEST_CONTEXT_HARNESS = $(BUILD_DIR)/ContextCaptureHarness.swift
 TEST_DISPATCH_HARNESS = $(BUILD_DIR)/AppTextInsertionDispatchHarness.swift
 TEST_PRODUCTION_SOURCES = \
+	LocalCleanup/CleanupFailure.swift \
 	LocalCleanup/CleanupPolicy.swift \
 	LocalASR/WordErrorRate.swift \
 	Sources/APIConfigurationDraft.swift \
