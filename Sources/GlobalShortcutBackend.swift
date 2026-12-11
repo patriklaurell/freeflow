@@ -1,11 +1,9 @@
 import Cocoa
-import os.log
 
-private let shortcutLog = OSLog(subsystem: "com.zachlatta.freeflow", category: "Shortcuts")
-
-enum GlobalShortcutBackendError: LocalizedError {
-    case eventTapUnavailable
-    case eventTapRunLoopSourceUnavailable
+enum GlobalShortcutBackendError: String, LocalizedError {
+    case eventTapUnavailable = "event_tap_unavailable"
+    case eventTapRunLoopSourceUnavailable = "run_loop_source_unavailable"
+    case eventTapInactive = "event_tap_inactive"
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +11,8 @@ enum GlobalShortcutBackendError: LocalizedError {
             return "Global shortcut monitoring could not start. \(AppName.displayName) requires keyboard monitoring permission for global shortcuts."
         case .eventTapRunLoopSourceUnavailable:
             return "Global shortcut monitoring could not start because the event tap run loop source could not be created."
+        case .eventTapInactive:
+            return "Global shortcut monitoring is inactive. Check keyboard monitoring permissions in System Settings > Privacy & Security."
         }
     }
 }
@@ -25,9 +25,19 @@ final class GlobalShortcutBackend {
     var onInputEvent: ((ShortcutInputEvent) -> ShortcutConsumeDecision)?
     var onEscapeKeyPressed: (() -> Bool)?
 
+    var health: ShortcutListenerHealth {
+        guard let tap = eventTap, let source = eventTapRunLoopSource else { return .missing }
+        guard CFMachPortIsValid(tap), CFRunLoopSourceIsValid(source) else { return .invalid }
+        return CGEvent.tapIsEnabled(tap: tap) ? .running : .disabled
+    }
+
     func start() throws {
         stop()
         try installEventTap()
+        guard health == .running else {
+            stop()
+            throw GlobalShortcutBackendError.eventTapInactive
+        }
         fnKeyIsDown = ModifierKeyEventState.currentFunctionKeyIsDown()
     }
 
@@ -66,13 +76,11 @@ final class GlobalShortcutBackend {
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            os_log(.error, log: shortcutLog, "Failed to install global shortcut event tap")
             throw GlobalShortcutBackendError.eventTapUnavailable
         }
 
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
-            os_log(.error, log: shortcutLog, "Failed to create run loop source for global shortcut event tap")
             throw GlobalShortcutBackendError.eventTapRunLoopSourceUnavailable
         }
 

@@ -43,6 +43,7 @@ TEST_PRODUCTION_SOURCES = \
 	Sources/UpdateManager.swift \
 	Sources/ShortcutCore/DictationShortcutSessionController.swift \
 	Sources/ShortcutCore/ShortcutMatcher.swift \
+	Sources/ShortcutCore/ShortcutRecoveryPolicy.swift \
 	Sources/ShortcutCore/ShortcutModels.swift
 TEST_SOURCES = $(shell find Tests -name '*.swift' -type f | LC_ALL=C sort)
 SHELL_SCRIPTS = $(wildcard scripts/*.sh) $(shell find .github/scripts .agents/skills -name '*.sh' -type f | LC_ALL=C sort)

@@ -18,6 +18,7 @@ struct FreeFlowTests {
         ShortcutCleanupPreferenceTests.run()
         OriginalFieldInsertionPreferenceTests.run()
         ShortcutCoreTests.run()
+        ShortcutRecoveryPolicyTests.run()
         SemanticVersionTests.run()
         LLMCooldownManagerTests.run()
         PostProcessingServiceTests.run()

@@ -85,6 +85,19 @@ log show --last 15m --style compact --predicate 'subsystem == "com.zachlatta.fre
 
 These diagnostics never include transcripts, model responses, prompts, vocabulary, application context, file paths, or underlying error descriptions. They are local OS logs with system-managed retention, not telemetry or an additional transcript log. Existing dictation-history storage is unchanged. Verification hashes all model bytes with bounded per-block temporary memory; verified models are reused until the app restarts.
 
+
+### Startup and shortcut diagnostics (Mac)
+
+The `Lifecycle` category under the local subsystem records launch/reopen events and boolean permission state. Shortcut diagnostics use the existing `com.zachlatta.freeflow` subsystem, `Recording` category, with the fixed `shortcut_monitor` prefix. Filter by that prefix; older unrelated Recording events may contain provider descriptions or macro names.
+
+```sh
+log show --last 15m --style compact --predicate '(subsystem == "com.zachlatta.freeflow.local" AND category == "Lifecycle") OR (subsystem == "com.zachlatta.freeflow" AND category == "Recording" AND eventMessage BEGINSWITH "shortcut_monitor ")'
+```
+
+These events report listener start/ready/failure/recovery, fixed reason codes, and Accessibility/input-monitoring booleans. They do not record key presses, text, foreground apps, or window titles. Listener health is checked every five seconds. Missing, invalid or disabled listeners are repaired only while idle, after setup and Accessibility authorization; persistent failures retry at most every 30 seconds. A restored permission can trigger an immediate idle retry. Healthy listeners, shortcut capture and active/pending dictation are left alone. No code grants or resets system permissions.
+
+Launching the already-running app from a launcher now brings Settings forward, or returns to setup if incomplete, regardless of unrelated visible windows. If startup diagnostics report `accessibility=0`, restore FreeFlow Local's existing approval in System Settings → Privacy & Security → Accessibility, then return to a normal text field. Reopen and live shortcut behavior require manual acceptance on the target Mac.
+
 ## Vocabulary learning
 
 **Suggest vocabulary from edits after dictation** defaults off. With this option enabled, supported focused Accessibility text fields are observed for at most 30 seconds after an insertion is confirmed. Secure and unsupported controls are excluded; losing focus, restarting recording, disabling learning, or changing text outside the inserted span ends observation. Automatic Enter submissions are not watched.
@@ -170,3 +183,10 @@ Measure recording-stop to confirmed insertion (separately from the smoke runner'
 - Fresh model integrity verification took 1.43 seconds; the first cleanup afterward took 1.40 seconds. Seven warm cleanup calls took 0.59–1.22 seconds (median 1.015 seconds) on this M4 Pro. These exclude ASR and insertion and do not measure microphone-to-insertion latency.
 - Missing-model, pre-cancelled, and empty-input probes produced the expected typed failures/cancellation. Synthetic helper unified logs were checked for paired start/outcome events and only the documented diagnostic fields; both preservation rejections and input failures exposed their fixed stage/reason codes.
 - The rebuilt ad-hoc signed app was installed and launched with cleanup enabled. Globe hold-to-dictate and Right Option Paste Again settings were preserved. A fresh microphone-to-insertion check with this build remains pending; the synthetic checks did not physically disable networking. No new network behavior was introduced.
+
+
+## Startup recovery validation — 2026-12-11
+
+- The installed process remained responsive with its menu-bar icon present, but the OS reported no event tap owned by it. PID-filtered startup logs confirmed event-tap creation failures; a normal restart did not restore the listener.
+- The recovery update passes `make check`, focused idle/permission/cooldown regressions, `git diff --check`, full local app/smoke builds and strict signature verification. The reopened-window change needs a manual UI check; this agent session cannot inspect native UI.
+- The rebuilt app was installed and launched with existing models, cleanup and shortcuts preserved. Its own diagnostics reported Accessibility and input-monitoring authorization false, confirming a system-permission blocker. Live dictation and Raycast reopening remain pending the user's permission restoration and check. No system permissions or signing configuration were changed by this fix.

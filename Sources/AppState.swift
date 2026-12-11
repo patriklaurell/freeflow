@@ -651,6 +651,11 @@ final class AppState: ObservableObject, @unchecked Sendable {
     let hotkeyManager = HotkeyManager()
     let overlayManager = RecordingOverlayManager()
     private var accessibilityTimer: Timer?
+    private var hotkeyHealthTimer: Timer?
+    private var shortcutRecoveryPolicy = ShortcutRecoveryPolicy()
+    private var lastHotkeyFailureCode: String?
+    private var hotkeyRecoveryAnnounced = false
+    private var lastHotkeyPermissions: (accessibility: Bool, listen: Bool)?
     private var audioLevelCancellable: AnyCancellable?
     private var debugOverlayTimer: Timer?
     private var recordingInitializationTimer: DispatchSourceTimer?
@@ -910,6 +915,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     deinit {
+        hotkeyHealthTimer?.invalidate()
         removeAudioDeviceObservers()
         AppState.writeRecordingStateFlag(false)
     }
@@ -1452,6 +1458,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
         accessibilityTimer = nil
         hasAccessibility = AXIsProcessTrusted()
         hasScreenRecordingPermission = hasScreenCapturePermission()
+        recoverHotkeyMonitoringIfNeeded()
         if hasAccessibility && hasScreenRecordingPermission {
             return
         }
@@ -1460,6 +1467,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                 guard let self else { return }
                 self.hasAccessibility = AXIsProcessTrusted()
                 self.hasScreenRecordingPermission = self.hasScreenCapturePermission()
+                self.recoverHotkeyMonitoringIfNeeded()
                 if self.hasAccessibility && self.hasScreenRecordingPermission {
                     self.accessibilityTimer?.invalidate()
                     self.accessibilityTimer = nil
@@ -1806,6 +1814,47 @@ final class AppState: ObservableObject, @unchecked Sendable {
             self?.handleEscapeKeyPress() ?? false
         }
         restartHotkeyMonitoring()
+        startHotkeyHealthMonitoring()
+    }
+
+    private func startHotkeyHealthMonitoring() {
+        hotkeyHealthTimer?.invalidate()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async { self?.recoverHotkeyMonitoringIfNeeded() }
+        }
+        timer.tolerance = 1
+        hotkeyHealthTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Called by health polling and app reopen; never prompts for permission.
+    func recoverHotkeyMonitoringIfNeeded() {
+        guard shouldMonitorHotkeys else { return }
+        let granted = AXIsProcessTrusted()
+        let listenAccess = CGPreflightListenEventAccess()
+        if let previous = lastHotkeyPermissions,
+           previous.accessibility != granted || previous.listen != listenAccess {
+            os_log(.default, log: recordingLog, "shortcut_monitor event=permission_changed accessibility=%{public}d listen_access=%{public}d", granted, listenAccess)
+        }
+        lastHotkeyPermissions = (granted, listenAccess)
+        hasAccessibility = granted
+        let health = hotkeyManager.listenerHealth
+        let snapshot = ShortcutRecoveryPolicy.Snapshot(
+            shouldMonitor: shouldMonitorHotkeys, hasCompletedSetup: hasCompletedSetup,
+            hasAccessibility: granted, listenerHealth: health,
+            isRecording: isRecording, isTranscribing: isTranscribing,
+            hasPendingShortcutStart: pendingShortcutStartMode != nil || pendingShortcutStartTask != nil,
+            isCapturingShortcut: isCapturingShortcut,
+            isAwaitingMicrophonePermission: isAwaitingMicrophonePermission
+        )
+        guard let reason = shortcutRecoveryPolicy.recoveryReason(
+            for: snapshot, now: ProcessInfo.processInfo.systemUptime
+        ) else { return }
+        if !hotkeyRecoveryAnnounced {
+            os_log(.default, log: recordingLog, "shortcut_monitor event=recovery reason=%{public}@ state=%{public}@", reason.rawValue, health.rawValue)
+            hotkeyRecoveryAnnounced = true
+        }
+        restartHotkeyMonitoring(isRecovery: true)
     }
 
     private func updateInsertionAccessibilityPreparation() {
@@ -1829,7 +1878,16 @@ final class AppState: ObservableObject, @unchecked Sendable {
     }
 
     func stopHotkeyMonitoring() {
+        if shouldMonitorHotkeys {
+            os_log(.default, log: recordingLog, "shortcut_monitor event=stopped")
+        }
         shouldMonitorHotkeys = false
+        hotkeyHealthTimer?.invalidate()
+        hotkeyHealthTimer = nil
+        shortcutRecoveryPolicy.reset()
+        lastHotkeyFailureCode = nil
+        hotkeyRecoveryAnnounced = false
+        lastHotkeyPermissions = nil
         insertionAccessibilityCancellable = nil
         hotkeyMonitoringErrorMessage = nil
         hotkeyManager.onShortcutEvent = nil
@@ -1863,18 +1921,34 @@ final class AppState: ObservableObject, @unchecked Sendable {
         )
     }
 
-    private func restartHotkeyMonitoring() {
-        guard shouldMonitorHotkeys, !isCapturingShortcut, !isAwaitingMicrophonePermission else {
+    private func restartHotkeyMonitoring(isRecovery: Bool = false) {
+        guard shouldMonitorHotkeys, hasCompletedSetup, !isCapturingShortcut, !isAwaitingMicrophonePermission else {
             hotkeyManager.stop()
             return
         }
 
+        let accessibilityGranted = AXIsProcessTrusted()
+        let listenAccess = CGPreflightListenEventAccess()
+        lastHotkeyPermissions = (accessibilityGranted, listenAccess)
+        shortcutRecoveryPolicy.recordAttempt(now: ProcessInfo.processInfo.systemUptime,
+                                             hasAccessibility: accessibilityGranted)
+        if !isRecovery {
+            os_log(.default, log: recordingLog, "shortcut_monitor event=start accessibility=%{public}d listen_access=%{public}d", accessibilityGranted, listenAccess)
+        }
         do {
             try hotkeyManager.start(configuration: activeShortcutConfiguration)
             hotkeyMonitoringErrorMessage = nil
+            lastHotkeyFailureCode = nil
+            hotkeyRecoveryAnnounced = false
+            os_log(.default, log: recordingLog, "shortcut_monitor event=ready state=running")
         } catch {
             hotkeyMonitoringErrorMessage = error.localizedDescription
-            os_log(.error, log: recordingLog, "Hotkey monitoring failed to start: %{public}@", error.localizedDescription)
+            let code = (error as? GlobalShortcutBackendError)?.rawValue ?? "unexpected_failure"
+            let signature = "\(code):\(accessibilityGranted):\(listenAccess)"
+            if lastHotkeyFailureCode != signature {
+                os_log(.error, log: recordingLog, "shortcut_monitor event=failed reason=%{public}@ accessibility=%{public}d listen_access=%{public}d", code, accessibilityGranted, listenAccess)
+                lastHotkeyFailureCode = signature
+            }
         }
     }
 

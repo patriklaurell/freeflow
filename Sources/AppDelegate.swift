@@ -1,4 +1,9 @@
 import SwiftUI
+import os
+
+private let lifecycleLog = Logger(
+    subsystem: LocalDictationBuild.isEnabled ? "com.zachlatta.freeflow.local" : "com.zachlatta.freeflow",
+    category: "Lifecycle")
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     let appState = AppState()
@@ -6,6 +11,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        lifecycleLog.notice("lifecycle event=launch setup_completed=\(self.appState.hasCompletedSetup, privacy: .public) accessibility_trusted=\(AXIsProcessTrusted(), privacy: .public) input_monitoring=\(CGPreflightListenEventAccess(), privacy: .public)")
         if !LocalDictationBuild.isEnabled { NetworkMonitor.shared.start() }
 
         NotificationCenter.default.addObserver(
@@ -38,11 +44,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard appState.hasCompletedSetup else { return true }
-        if !flag {
+        lifecycleLog.notice("lifecycle event=reopen setup_completed=\(self.appState.hasCompletedSetup, privacy: .public)")
+        // A visible menu/overlay or a window on another Space must not make an
+        // explicit Dock/Finder/launcher reopen appear to do nothing.
+        if appState.hasCompletedSetup {
+            appState.recoverHotkeyMonitoringIfNeeded()
             showSettingsWindow()
+        } else if let setupWindow {
+            revealWindow(setupWindow)
+        } else {
+            showSetupWindow()
         }
         return true
+    }
+
+    private func revealWindow(_ window: NSWindow) {
+        NSApp.setActivationPolicy(.regular)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc func handleShowSetup() {
@@ -87,18 +107,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettingsWindow() {
         NSApp.setActivationPolicy(.regular)
-
-        if let settingsWindow, settingsWindow.isVisible {
-            settingsWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        if settingsWindow == nil {
-            presentSettingsWindow()
+        if let settingsWindow {
+            revealWindow(settingsWindow)
         } else {
-            settingsWindow?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            presentSettingsWindow()
         }
     }
 
