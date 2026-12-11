@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "FreeFlowLocal",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v18)],
     products: [
+        .library(name: "LocalASR", targets: ["LocalASR"]),
         .executable(name: "FreeFlowLocal", targets: ["FreeFlowLocal"]),
         .executable(name: "ParakeetSmoke", targets: ["ParakeetSmoke"]),
         .executable(name: "CleanupSmoke", targets: ["CleanupSmoke"]),

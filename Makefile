@@ -15,6 +15,7 @@ TEST_RUNNER = $(BUILD_DIR)/FreeFlowTests
 TEST_CONTEXT_HARNESS = $(BUILD_DIR)/ContextCaptureHarness.swift
 TEST_DISPATCH_HARNESS = $(BUILD_DIR)/AppTextInsertionDispatchHarness.swift
 TEST_PRODUCTION_SOURCES = \
+	LocalCleanup/CleanupFailure.swift \
 	LocalCleanup/CleanupPolicy.swift \
 	LocalASR/WordErrorRate.swift \
 	Sources/APIConfigurationDraft.swift \
@@ -42,6 +43,7 @@ TEST_PRODUCTION_SOURCES = \
 	Sources/UpdateManager.swift \
 	Sources/ShortcutCore/DictationShortcutSessionController.swift \
 	Sources/ShortcutCore/ShortcutMatcher.swift \
+	Sources/ShortcutCore/ShortcutRecoveryPolicy.swift \
 	Sources/ShortcutCore/ShortcutModels.swift
 TEST_SOURCES = $(shell find Tests -name '*.swift' -type f | LC_ALL=C sort)
 SHELL_SCRIPTS = $(wildcard scripts/*.sh) $(shell find .github/scripts .agents/skills -name '*.sh' -type f | LC_ALL=C sort)

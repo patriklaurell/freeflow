@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; media-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Local microphone capture</title>
+</head>
+<body><script>
+// WebKit capture architecture adapted from stephancill/ios-keyboard-dictation.
+// Copyright (c) 2026 Stephan Cilliers, MIT; see ThirdPartyNotices/KeyboardCapture-MIT.txt.
+'use strict';
+
+// Stateful, band-limited conversion. The final flush preserves all delivered
+// source samples, including the filter tail; it does not invent extra duration.
+class PCMResampler {
+  constructor(sourceRate, targetRate = 16000) {
+    if (!Number.isFinite(sourceRate) || sourceRate < targetRate || sourceRate > 192000) {
+      throw new Error('unsupported-sample-rate');
+    }
+    this.sourceRate = sourceRate;
+    this.targetRate = targetRate;
+    this.radius = 32;
+    this.ratio = sourceRate / targetRate;
+    this.cutoff = 0.46 / this.ratio;
+    // Cache polyphase FIR coefficients; no trig or allocation per output sample.
+    this.phaseCount = 320;
+    this.kernels = Array.from({ length: this.phaseCount }, (_, phase) => {
+      const coefficients = [];
+      let sum = 0;
+      for (let tap = -this.radius + 1; tap <= this.radius; tap++) {
+        const distance = tap - phase / this.phaseCount;
+        const argument = 2 * this.cutoff * distance;
+        const sinc = Math.abs(argument) < 1e-12 ? 1 : Math.sin(Math.PI * argument) / (Math.PI * argument);
+        const window = 0.5 * (1 + Math.cos(Math.PI * distance / this.radius));
+        const coefficient = 2 * this.cutoff * sinc * window;
+        coefficients.push(coefficient);
+        sum += coefficient;
+      }
+      return Float64Array.from(coefficients, coefficient => coefficient / sum);
+    });
+    this.buffer = Array(this.radius).fill(0);
+    this.firstIndex = -this.radius;
+    this.inputCount = 0;
+    this.outputCount = 0;
+    this.finished = false;
+  }
+
+  push(samples) {
+    if (this.finished) throw new Error('resampler-finished');
+    for (const sample of samples) this.buffer.push(Number.isFinite(sample) ? sample : 0);
+    this.inputCount += samples.length;
+    return this.render(false);
+  }
+
+  flush() {
+    if (this.finished) return new Int16Array(0);
+    this.finished = true;
+    for (let index = 0; index <= this.radius; index++) this.buffer.push(0);
+    return this.render(true);
+  }
+
+  render(flushing) {
+    const output = [];
+    const targetCount = Math.floor(this.inputCount * this.targetRate / this.sourceRate);
+    while (this.outputCount < targetCount) {
+      const center = this.outputCount * this.ratio;
+      const centerIndex = Math.floor(center);
+      const right = centerIndex + this.radius;
+      if (!flushing && right >= this.firstIndex + this.buffer.length) break;
+      const phase = Math.min(this.phaseCount - 1, Math.floor((center - centerIndex) * this.phaseCount));
+      const kernel = this.kernels[phase];
+      let weighted = 0;
+      const startIndex = centerIndex - this.radius + 1 - this.firstIndex;
+      for (let tap = 0; tap < kernel.length; tap++) {
+        weighted += (this.buffer[startIndex + tap] || 0) * kernel[tap];
+      }
+      const sample = Math.max(-1, Math.min(1, weighted));
+      output.push(Math.round(sample * (sample < 0 ? 32768 : 32767)));
+      this.outputCount++;
+    }
+    // Keep only the next convolution's history, independent of recording length.
+    const keepFrom = Math.floor(this.outputCount * this.ratio) - this.radius + 1;
+    const remove = Math.max(0, Math.min(this.buffer.length, keepFrom - this.firstIndex));
+    this.buffer.splice(0, remove);
+    this.firstIndex += remove;
+    return Int16Array.from(output);
+  }
+}
+
+(() => {
+  const targetRate = 16000;
+  const maximumPacketSamples = 4096;
+  const post = message => window.webkit.messageHandlers.capture.postMessage(message);
+  let active;
+
+  // Encode explicitly little endian; native does not depend on typed-array alignment.
+  const encode = samples => {
+    let binary = '';
+    for (const sample of samples) {
+      const bits = sample & 0xffff;
+      binary += String.fromCharCode(bits & 255, bits >>> 8);
+    }
+    return btoa(binary);
+  };
+
+  const emit = (capture, samples) => {
+    for (let offset = 0; offset < samples.length; offset += maximumPacketSamples) {
+      const packet = samples.subarray(offset, offset + maximumPacketSamples);
+      post({
+        type: 'audio', sessionID: capture.sessionID, sequence: capture.sequence++,
+        sampleRate: targetRate, sampleCount: packet.length, data: encode(packet)
+      });
+      capture.totalSamples += packet.length;
+    }
+  };
+
+  const releaseInput = capture => {
+    clearInterval(capture.watchdog);
+    if (capture.processor) {
+      capture.processor.onaudioprocess = null;
+      capture.processor.disconnect();
+    }
+    capture.source?.disconnect();
+    capture.sink?.disconnect();
+    capture.stream?.getTracks().forEach(track => { track.onended = null; track.stop(); });
+    if (capture.context) capture.context.onstatechange = null;
+    if (capture.audioSession) {
+      capture.audioSession.onstatechange = null;
+      try { capture.audioSession.type = capture.previousType; } catch (_) {}
+    }
+  };
+
+  const finish = async (capture, reason, acknowledge) => {
+    if (capture.stopping) return;
+    capture.stopping = true;
+    releaseInput(capture);
+    // No await precedes the final PCM: messages are ordered before the final ack.
+    if (acknowledge && capture.resampler) emit(capture, capture.resampler.flush());
+    try { await capture.context?.close(); } catch (_) {}
+    if (active === capture) active = undefined;
+    if (acknowledge) {
+      post({ type: 'stopped', sessionID: capture.sessionID,
+             nextSequence: capture.sequence, totalSamples: capture.totalSamples });
+    } else if (reason) {
+      post({ type: 'failed', sessionID: capture.sessionID, reason });
+    }
+  };
+
+  window.FreeFlowCapture = {
+    async start(sessionID) {
+      if (active) await finish(active, undefined, false);
+      const audioSession = navigator.audioSession;
+      const capture = {
+        sessionID, sequence: 0, totalSamples: 0, stopping: false,
+        lastHeartbeat: performance.now(), audioSession,
+        previousType: audioSession?.type ?? 'auto'
+      };
+      active = capture;
+      capture.watchdog = setInterval(() => {
+        if (performance.now() - capture.lastHeartbeat > 3000) {
+          void finish(capture, 'heartbeat-expired', false);
+        }
+      }, 500);
+      try {
+        try { if (audioSession) audioSession.type = 'play-and-record'; } catch (_) {}
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        // A cancelled permission/start request may resolve after native has moved on.
+        if (capture.stopping || active !== capture) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        capture.stream = stream;
+        const track = stream.getAudioTracks()[0];
+        if (!track) throw new Error('no-audio-track');
+        track.onended = () => { void finish(capture, 'track-ended', false); };
+        // Creating this only on Record avoids taking audio focus on keyboard appearance.
+        const context = new AudioContext({ latencyHint: 'interactive' });
+        capture.context = context;
+        await context.resume();
+        if (capture.stopping || active !== capture) return;
+        capture.resampler = new PCMResampler(context.sampleRate, targetRate);
+        // ScriptProcessor is the known working keyboard path. An AudioWorklet
+        // replacement must pass the same device/lifecycle tests before switching.
+        capture.processor = context.createScriptProcessor(1024, 1, 1);
+        capture.sink = context.createGain();
+        capture.sink.gain.value = 0;
+        capture.processor.connect(capture.sink);
+        capture.sink.connect(context.destination);
+        capture.source = context.createMediaStreamSource(stream);
+        capture.source.connect(capture.processor);
+        context.onstatechange = () => {
+          if (context.state !== 'running') void finish(capture, 'context-interrupted', false);
+        };
+        if (audioSession) audioSession.onstatechange = () => {
+          if (audioSession.state === 'interrupted') void finish(capture, 'audio-session-interrupted', false);
+        };
+        post({ type: 'started', sessionID });
+        capture.processor.onaudioprocess = event => {
+          if (capture.stopping || active !== capture) return;
+          try {
+            emit(capture, capture.resampler.push(event.inputBuffer.getChannelData(0)));
+          } catch (_) {
+            void finish(capture, 'audio-processing-failed', false);
+          }
+        };
+      } catch (_) {
+        if (!capture.stopping) await finish(capture, 'microphone-unavailable', false);
+      }
+    },
+    stop(sessionID) {
+      if (active?.sessionID === sessionID) void finish(active, undefined, true);
+    },
+    cancel(sessionID) {
+      if (active?.sessionID === sessionID) void finish(active, undefined, false);
+    },
+    heartbeat(sessionID) {
+      if (active?.sessionID === sessionID) active.lastHeartbeat = performance.now();
+    }
+  };
+  window.addEventListener('pagehide', () => {
+    if (active) void finish(active, 'page-hidden', false);
+  });
+  post({ type: 'ready' });
+})();
+</script></body>
+</html>

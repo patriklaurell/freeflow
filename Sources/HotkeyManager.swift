@@ -11,6 +11,8 @@ final class HotkeyManager {
     var onShortcutEvent: ((ShortcutEvent) -> Void)?
     var onEscapeKeyPressed: (() -> Bool)?
 
+    var listenerHealth: ShortcutListenerHealth { backend.health }
+
     var currentPressedModifiers: ShortcutModifiers {
         inputState.currentModifiers
     }

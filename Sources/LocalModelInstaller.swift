@@ -31,7 +31,7 @@ actor LocalModelInstaller {
     }
 
     func install(_ model: LocalModelDescriptor, progress: @escaping @Sendable (Int, Int) -> Void) async throws -> URL {
-        guard !installing else { throw ModelError(message: "A model download is already running.") }
+        guard !installing else { throw ModelError(message: "A model download is already running.", code: .installBusy) }
         verifiedRevisions.remove(model.repository + ":" + model.revision)
         installing = true
         defer { installing = false }
@@ -56,7 +56,7 @@ actor LocalModelInstaller {
             else { (temporary, response) = try await downloadWithRetry(url, session: session) }
             defer { try? FileManager.default.removeItem(at: temporary) }
             guard let status = (response as? HTTPURLResponse)?.statusCode, [200, 206].contains(status),
-                  response.url?.scheme == "https" else { throw ModelError(message: "Model download failed. Please retry.") }
+                  response.url?.scheme == "https" else { throw ModelError(message: "Model download failed. Please retry.", code: .downloadFailed) }
             let output = stage.appendingPathComponent(file.path)
             try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: temporary, to: output)
@@ -88,7 +88,7 @@ actor LocalModelInstaller {
                 try await Task.sleep(for: .seconds(attempt + 1))
             }
         }
-        throw ModelError(message: "Model download failed. Please retry.")
+        throw ModelError(message: "Model download failed. Please retry.", code: .downloadFailed)
     }
 
     private func directory(_ model: LocalModelDescriptor) -> URL { root.appendingPathComponent(model.folder, isDirectory: true) }
@@ -101,7 +101,7 @@ actor LocalModelInstaller {
         guard safe(model.folder), !model.folder.contains("/"), safe(model.repository),
               model.revision.count == 40, model.revision.allSatisfy(\.isHexDigit),
               !model.files.isEmpty, model.files.allSatisfy({ safe($0.path) && $0.size > 0 && $0.sha256.count == 64 }) else {
-            throw ModelError(message: "Invalid model manifest.")
+            throw ModelError(message: "Invalid model manifest.", code: .invalidManifest)
         }
     }
 
@@ -112,31 +112,66 @@ actor LocalModelInstaller {
             let url = directory.appendingPathComponent(file.path)
             // Refuse links outside the model directory, including links in parent components.
             guard url.resolvingSymlinksInPath().path.hasPrefix(directory.resolvingSymlinksInPath().path + "/") else {
-                throw ModelError(message: "Model files must be stored inside their model folder.")
+                throw ModelError(message: "Model files must be stored inside their model folder.", code: .modelPathInvalid)
             }
             try verifyFile(file, at: url)
         }
     }
 
     private func verifyFile(_ file: LocalModelFile, at url: URL) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular,
-              (attributes[.size] as? NSNumber)?.int64Value == file.size else {
-            throw ModelError(message: "Model file is missing or incomplete: \(file.path)")
-        }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
+        do {
             try Task.checkCancellation()
-            hash.update(data: data)
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.size] as? NSNumber)?.int64Value == file.size else {
+                throw ModelError(message: "Model file is missing or incomplete: \(file.path)", code: .fileMissingOrIncomplete)
+            }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hash = SHA256()
+            var total: Int64 = 0
+            // Foundation's temporary read buffers must be released per block,
+            // not retained until a multi-gigabyte model finishes verification.
+            while try autoreleasepool(invoking: {
+                try Task.checkCancellation()
+                guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { return false }
+                total += Int64(data.count)
+                guard total <= file.size else {
+                    throw ModelError(message: "Model file is missing or incomplete: \(file.path)", code: .fileMissingOrIncomplete)
+                }
+                hash.update(data: data)
+                return true
+            }) {}
+            guard total == file.size else {
+                throw ModelError(message: "Model file is missing or incomplete: \(file.path)", code: .fileMissingOrIncomplete)
+            }
+            let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actual == file.sha256 else {
+                throw ModelError(message: "Model integrity check failed: \(file.path)", code: .integrityMismatch)
+            }
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError || error is ModelError { throw error }
+            // Do not propagate Foundation descriptions containing local paths.
+            throw ModelError(message: "Model file is missing or incomplete: \(file.path)", code: .fileMissingOrIncomplete)
         }
-        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        guard actual == file.sha256 else { throw ModelError(message: "Model integrity check failed: \(file.path)") }
     }
 
-    struct ModelError: LocalizedError {
+    struct ModelError: LocalizedError, Sendable {
+        /// Stable, content-free reasons for diagnostics; never log `message`.
+        enum Code: String, Sendable {
+            case invalidManifest, modelPathInvalid, fileMissingOrIncomplete
+            case integrityMismatch, downloadFailed, installBusy
+        }
+
         let message: String
+        let code: Code
+
+        init(message: String, code: Code) {
+            self.message = message
+            self.code = code
+        }
+
         var errorDescription: String? { message }
     }
 }
